@@ -49,9 +49,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 2)
 
     def test_default_command_is_plan_and_writes_nothing(self):
-        completed, state = self.run_cli("--platform", "openclash")
-        self.assertEqual(completed.returncode, 2)
-        self.assertIn("--node-source", completed.stderr)
+        completed, state = self.run_cli(
+            "--platform", "openclash",
+            "--node-source", str(ROOT / "missing-node-source.yaml"),
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("节点来源", completed.stderr)
         self.assertFalse(state.exists())
 
     def test_deploy_without_apply_exits_4(self):
@@ -82,11 +85,30 @@ class CliTest(unittest.TestCase):
         self.assertIn("--backup-dir", completed.stderr)
         self.assertFalse(state.exists())
 
-    def test_openclash_plan_requires_node_source(self):
-        completed, state = self.run_cli("plan", "--platform", "openclash")
-        self.assertEqual(completed.returncode, 2)
-        self.assertIn("CLASH_NODE_SOURCE", completed.stderr)
-        self.assertFalse(state.exists())
+    def test_openclash_plan_defaults_to_remote_nodes_without_node_source(self):
+        cli = load_platform_module()
+        parser = cli._parser()
+        args = parser.parse_args(["plan", "--platform", "openclash", "--json"])
+        fake_plan = {
+            "built": {
+                "dns_listen": "127.0.0.1:7874",
+                "total": 2,
+                "usable": 2,
+                "static_bad": [],
+                "node_source_mode": "remote",
+                "node_source": "/etc/openclash/config/clash-platform.yaml",
+            },
+            "state": {"config_path": "/etc/openclash/config/clash-platform.yaml"},
+            "summary": {"has_changes": False},
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLASH_NODE_SOURCE", None)
+            with mock.patch.object(cli.platform_openclash, "plan_openclash", return_value=fake_plan) as mock_plan, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                code = cli.cmd_plan(args, parser)
+        self.assertEqual(code, 0)
+        self.assertIsNone(mock_plan.call_args[0][1])
+        self.assertIn('"node_source_mode": "remote"', stdout.getvalue())
 
 
 import argparse

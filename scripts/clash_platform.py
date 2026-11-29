@@ -49,7 +49,7 @@ def _parser():
     parser.add_argument("--workdir", type=Path, default=None)
     parser.add_argument("--profile", default=None, help="目标 Verge profile UID")
     parser.add_argument("--node-source", type=Path, default=None,
-                        help="OpenClash 节点来源 FIB profile；也可用 CLASH_NODE_SOURCE")
+                        help="可选：覆盖 OpenClash 节点来源的本地 FIB profile（也可用 CLASH_NODE_SOURCE）；不指定时默认保留设备原有节点")
     parser.add_argument("--backup-dir", type=Path, default=None)
     parser.add_argument("--latest", action="store_true",
                         help="rollback 时自动选择最近一次备份")
@@ -89,11 +89,9 @@ def _ssh(args):
     )
 
 
-def _node_source(args, parser):
+def _node_source(args, parser=None):
     value = args.node_source or os.environ.get("CLASH_NODE_SOURCE")
-    if not value:
-        parser.error("OpenClash 需要 --node-source 或 CLASH_NODE_SOURCE")
-    return Path(value)
+    return Path(value) if value else None
 
 
 def _public_plan(platform, plan):
@@ -115,6 +113,8 @@ def _public_plan(platform, plan):
         "target": platform_openclash.NEW_CONFIG,
         "port": platform_openclash.PORT,
         "current_config": plan["state"].get("config_path"),
+        "node_source_mode": built.get("node_source_mode", "local"),
+        "node_source": built.get("node_source"),
         "dns_listen": built.get("dns_listen"),
         "total": built.get("total"),
         "usable": built.get("usable"),
@@ -136,6 +136,12 @@ def _print_plan(platform, plan, show_diff=False):
         print("DNS 护栏：%s" % ("已就绪" if plan.get("dns_guard_ok") else "将补齐"), flush=True)
     else:
         built = plan["built"]
+        source_mode = built.get("node_source_mode")
+        source_label = built.get("node_source") or plan["state"].get("config_path")
+        if source_mode == "remote":
+            print("节点来源：保留设备原有节点（%s）" % source_label, flush=True)
+        elif source_label:
+            print("节点来源：本地文件（%s）" % source_label, flush=True)
         print("目标：%s；端口 %d；DNS %s" % (
             platform_openclash.NEW_CONFIG, platform_openclash.PORT, built.get("dns_listen")
         ), flush=True)

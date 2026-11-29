@@ -139,6 +139,45 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("REAL-SECRET", plan["diff"])
         self.assertEqual(plan["summary"]["files"], [platform_openclash.NEW_CONFIG])
 
+    def test_plan_preserves_remote_nodes_when_node_source_omitted(self):
+        remote_nodes = [
+            {"name": "原有节点 A", "type": "ss", "password": "OLD-SECRET", "server": "203.0.113.8", "port": 443},
+            {"name": "原有节点 B", "type": "vless", "uuid": "REAL-UUID", "server": "203.0.113.9", "port": 443,
+             "reality-opts": {"short-id": "12345678901234"}},
+        ]
+        ssh = FakeSsh(
+            self.state_text(),
+            files={"/etc/openclash/config/FIB.yaml": yaml.safe_dump({
+                "port": 7890,
+                "proxies": remote_nodes,
+                "proxy-groups": [{"name": "PROXY"}],
+                "rules": ["MATCH,PROXY"],
+            }, allow_unicode=True)},
+        )
+        plan = platform_openclash.plan_openclash(ROOT, None, ssh, builder=builder)
+        self.assertEqual(plan["built"]["node_source_mode"], "remote")
+        self.assertEqual(plan["built"]["node_source"], "/etc/openclash/config/FIB.yaml")
+        self.assertEqual(plan["built"]["total"], 2)
+        self.assertEqual(plan["built"]["usable"], 2)
+        self.assertEqual(plan["built"]["static_bad"], [])
+        self.assertEqual(plan["built"]["config"]["proxies"], remote_nodes)
+        self.assertEqual(plan["summary"]["proxies"]["added"], [])
+        self.assertEqual(plan["summary"]["proxies"]["removed"], [])
+        self.assertNotIn("OLD-SECRET", plan["diff"])
+
+    def test_plan_raises_when_remote_config_has_no_proxies(self):
+        ssh = FakeSsh(
+            self.state_text(),
+            files={"/etc/openclash/config/FIB.yaml": yaml.safe_dump({
+                "port": 7893,
+                "proxy-groups": [{"name": "PROXY"}],
+                "rules": ["MATCH,PROXY"],
+            }, allow_unicode=True)},
+        )
+        with self.assertRaises(platform_openclash.OpenClashError) as ctx:
+            platform_openclash.plan_openclash(ROOT, None, ssh, builder=builder)
+        self.assertIn("--node-source", str(ctx.exception))
+
     def test_plan_detects_group_property_changes_with_same_names(self):
         """回归：节点名与组名都不变、只有组类型/测速参数/图标变化时不能判为无变更。"""
 
