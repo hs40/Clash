@@ -12,6 +12,7 @@ import platform_overview
 import platform_state
 import platform_windows
 import verge_apply
+import win_ps
 from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
 from yaml_io import REPO_ROOT, PlatformError
 
@@ -29,22 +30,72 @@ def _default_ssh():
     )
 
 
-def autostart_command(root=REPO_ROOT, pythonw=None):
-    """构造写入 HKCU Run 的无黑框 pythonw.exe 启动命令。"""
+def autostart_target(root=REPO_ROOT, pythonw=None):
+    """返回开机自启目标可执行文件与入口脚本路径。"""
     root = Path(root)
     if pythonw is None:
         candidate = root / ".venv" / "Scripts" / "pythonw.exe"
         pythonw = candidate if candidate.is_file() else Path(sys.executable)
     app_script = root / "scripts" / "clash_tray_app.py"
-    return '"%s" "%s"' % (pythonw, app_script)
+    return Path(pythonw), app_script
+
+
+def autostart_command(root=REPO_ROOT, pythonw=None):
+    """构造写入 HKCU Run 的无黑框 pythonw.exe 启动命令。"""
+    exe, app_script = autostart_target(root=root, pythonw=pythonw)
+    return '"%s" "%s"' % (exe, app_script)
+
+
+def startup_shortcut_path():
+    """返回当前用户 Windows 启动文件夹中的快捷方式路径。"""
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    return (
+        Path(appdata)
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs"
+        / "Startup"
+        / ("%s.lnk" % AUTOSTART_VALUE_NAME)
+    )
+
+
+def _create_startup_shortcut(shortcut_path, target_exe, arguments, working_dir, ps_runner=None):
+    shortcut_path = Path(shortcut_path)
+    shortcut_path.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut(%s); "
+        "$sc.TargetPath = %s; "
+        "$sc.Arguments = %s; "
+        "$sc.WorkingDirectory = %s; "
+        "$sc.WindowStyle = 1; "
+        "$sc.Save()"
+        % (
+            win_ps.ps_quote(str(shortcut_path)),
+            win_ps.ps_quote(str(target_exe)),
+            win_ps.ps_quote(str(arguments)),
+            win_ps.ps_quote(str(working_dir)),
+        )
+    )
+    win_ps.run_powershell(script, runner=ps_runner)
 
 
 class _WinRegBackend:
-    """Windows HKCU Run 注册表读写适配器（仅在 Windows 上访问 winreg）。"""
+    """Windows 开机自启适配器：优先 HKCU Run 注册表，被拦截时自动回退至启动文件夹快捷方式。"""
 
-    def get(self):
-        if os.name != "nt":
-            return None
+    def __init__(self, root=REPO_ROOT, shortcut_path=None, ps_runner=None):
+        self.root = Path(root)
+        self._shortcut_path = Path(shortcut_path) if shortcut_path is not None else None
+        self._ps_runner = ps_runner
+
+    def _shortcut(self):
+        return self._shortcut_path if self._shortcut_path is not None else startup_shortcut_path()
+
+    def _reg_get(self):
         import winreg
 
         try:
@@ -54,24 +105,74 @@ class _WinRegBackend:
         except FileNotFoundError:
             return None
 
-    def set(self, command):
-        if os.name != "nt":
-            raise PlatformError("仅 Windows 支持开机自启注册表配置")
+    def _reg_set(self, command):
         import winreg
 
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+        except FileNotFoundError:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
 
-    def delete(self):
-        if os.name != "nt":
-            return
+    def _reg_delete(self):
         import winreg
 
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
                 winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, OSError):
             pass
+
+    def get(self):
+        if os.name != "nt":
+            return None
+        value = self._reg_get()
+        if value:
+            return value
+        shortcut = self._shortcut()
+        if shortcut is not None and shortcut.is_file():
+            return str(shortcut)
+        return None
+
+    def set(self, command):
+        if os.name != "nt":
+            raise PlatformError("仅 Windows 支持开机自启配置")
+        reg_err = None
+        try:
+            self._reg_set(command)
+            return "registry"
+        except OSError as exc:
+            reg_err = exc
+        shortcut = self._shortcut()
+        if shortcut is None:
+            raise PlatformError("写入注册表 Run 失败（%s），且无法定位系统启动文件夹" % reg_err) from reg_err
+        try:
+            pythonw, app_script = autostart_target(self.root)
+            _create_startup_shortcut(
+                shortcut,
+                target_exe=pythonw,
+                arguments='"%s"' % app_script,
+                working_dir=self.root,
+                ps_runner=self._ps_runner,
+            )
+            return "startup_shortcut"
+        except Exception as exc:
+            raise PlatformError(
+                "开机自启写入失败：注册表被拒绝（%s），且创建启动文件夹快捷方式失败（%s）"
+                % (reg_err, exc)
+            ) from exc
+
+    def delete(self):
+        if os.name != "nt":
+            return
+        self._reg_delete()
+        shortcut = self._shortcut()
+        if shortcut is not None:
+            try:
+                shortcut.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def tray_status_summary(overview):
@@ -124,7 +225,7 @@ class TrayController:
         self._appdir = Path(appdir) if appdir else None
         self.state = Path(state) if state else None
         self._ssh_factory = ssh_factory or _default_ssh
-        self._reg = reg_backend or _WinRegBackend()
+        self._reg = reg_backend or _WinRegBackend(root=self.root)
         self._overview_fn = overview_fn or platform_overview.collect_overview
         self.last_overview = None
 
@@ -229,20 +330,23 @@ class TrayController:
             raise PlatformError("UAC 提权启动被取消或失败（返回码 %d）" % rc)
         return True
 
+    def build_openclash_terminal_args(self, action, backup_dir=None):
+        """构造在独立 cmd 窗口中执行 OpenClash 部署/回滚的 argv 列表。"""
+        if action == "deploy":
+            script = str(self.root / "deploy-openclash.cmd")
+            return ["cmd.exe", "/k", "call", script]
+        if action == "rollback":
+            script = str(self.root / "rollback.cmd")
+            target = str(backup_dir) if backup_dir else "--latest"
+            return ["cmd.exe", "/k", "call", script, "openclash", target]
+        raise PlatformError("不支持的 OpenClash 终端操作：%r" % (action,))
+
     def launch_openclash_terminal(self, action, backup_dir=None):
         """在独立终端中运行 OpenClash 部署或回滚（不阻塞 GUI，保留交互确认）。"""
         if os.name != "nt":
             raise PlatformError("仅 Windows 支持终端启动")
-        if action == "deploy":
-            script = str(self.root / "deploy-openclash.cmd")
-            params = '/k "%s"' % script
-        elif action == "rollback":
-            script = str(self.root / "rollback.cmd")
-            target = str(backup_dir) if backup_dir else "--latest"
-            params = '/k "%s" openclash "%s"' % (script, target)
-        else:
-            raise PlatformError("不支持的 OpenClash 终端操作：%r" % (action,))
-        subprocess.Popen(["cmd.exe", params], cwd=str(self.root), creationflags=subprocess.CREATE_NEW_CONSOLE)
+        args = self.build_openclash_terminal_args(action, backup_dir=backup_dir)
+        subprocess.Popen(args, cwd=str(self.root), creationflags=subprocess.CREATE_NEW_CONSOLE)
         return True
 
     def get_autostart(self):

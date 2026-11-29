@@ -419,5 +419,25 @@ class RollbackTest(unittest.TestCase):
         self.assertIn("/etc/init.d/openclash restart", commands)
 
 
+class DetectDefaultNodeSourceTest(unittest.TestCase):
+    def test_detects_current_verge_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / "verge"
+            profiles_dir = appdir / "profiles"
+            profiles_dir.mkdir(parents=True)
+            target = profiles_dir / "abc123.yaml"
+            target.write_text("proxies:\n  - {name: hk, type: ss}\n", encoding="utf-8")
+            (appdir / "profiles.yaml").write_text(
+                "current: uid1\nitems:\n  - uid: uid1\n    name: FIB\n    file: abc123.yaml\n",
+                encoding="utf-8",
+            )
+            detected = platform_openclash.detect_default_node_source(appdir)
+            self.assertEqual(detected, ("FIB", str(target.resolve())))
+
+    def test_returns_none_when_missing_or_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(platform_openclash.detect_default_node_source(Path(tmp) / "missing"))
+
+
 if __name__ == "__main__":
     unittest.main()

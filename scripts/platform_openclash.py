@@ -17,6 +17,7 @@ import platform_diff
 import platform_probe
 import platform_state
 import platform_verify
+import verge_apply
 from platform_ssh import DEFAULT_HOST, SshError, _check_remote_path
 from verge_preflight import PreflightError, filter_bad_short_ids
 from yaml_io import PlatformError, load_yaml_dict
@@ -90,6 +91,30 @@ fi
         raise OpenClashError("OpenClash 未设置 config_path")
     _validate_remote_path(state["config_path"])
     return state
+
+
+def detect_default_node_source(appdir=None):
+    """只读探测本机 Clash Verge 当前活跃订阅路径，供交互式入口作为默认选项。"""
+    try:
+        base = Path(appdir) if appdir is not None else verge_apply.appdata_root()
+        profiles = load_yaml_dict(base / "profiles.yaml", unique_keys=False, error_cls=OpenClashError)
+        uid = profiles.get("current")
+        if not uid:
+            return None
+        item = verge_apply._find_item(profiles, uid)
+        if not isinstance(item, dict):
+            return None
+        relative = item.get("file")
+        if not relative or not isinstance(relative, str):
+            return None
+        profiles_dir = base / "profiles"
+        profile_path = verge_apply._assert_contained(profiles_dir / relative, profiles_dir, "profile 文件")
+        if not profile_path.is_file():
+            return None
+        name = str(item.get("name") or uid).strip()
+        return name, str(profile_path)
+    except Exception:
+        return None
 
 
 def load_node_source(path):

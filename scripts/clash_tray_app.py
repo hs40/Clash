@@ -16,6 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
 try:
     import explain as explain_mod
     import platform_overview
@@ -47,6 +50,8 @@ class ClashTrayApp:
         self.controller = controller or TrayController()
         self._ui_queue = queue.Queue()
         self._running = True
+        self._drain_after_id = None
+        self._poll_after_id = None
 
         self.root = tk.Tk()
         self.root.title("Clash Platform Control — 本地控制面板")
@@ -56,9 +61,9 @@ class ClashTrayApp:
 
         self._build_ui()
         self._setup_tray()
-        self.root.after(100, self._drain_queue)
+        self._drain_after_id = self.root.after(100, self._drain_queue)
         self.root.after(200, self.action_refresh_all)
-        self.root.after(POLL_INTERVAL_SECONDS * 1000, self._periodic_windows_poll)
+        self._poll_after_id = self.root.after(POLL_INTERVAL_SECONDS * 1000, self._periodic_windows_poll)
 
     def _build_ui(self):
         outer = ttk.Frame(self.root, padding=12)
@@ -132,6 +137,7 @@ class ClashTrayApp:
         footer.pack(fill=tk.X, pady=(6, 0))
         self.footer_var = tk.StringVar(value="托盘常驻中 · 每 60 秒静默刷新本机 Windows 状态 · 关闭窗口将最小化到托盘")
         ttk.Label(footer, textvariable=self.footer_var).pack(side=tk.LEFT)
+        ttk.Button(footer, text="退出程序", command=self.quit_app).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(footer, text="清空日志", command=self._clear_log).pack(side=tk.RIGHT)
 
     def _setup_tray(self):
@@ -163,7 +169,7 @@ class ClashTrayApp:
             except Exception as exc:
                 self._append_log("界面回调异常：%s" % exc)
         if self._running:
-            self.root.after(100, self._drain_queue)
+            self._drain_after_id = self.root.after(100, self._drain_queue)
 
     def _append_log(self, text):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -247,7 +253,7 @@ class ClashTrayApp:
                 pass
 
         threading.Thread(target=worker, daemon=True).start()
-        self.root.after(POLL_INTERVAL_SECONDS * 1000, self._periodic_windows_poll)
+        self._poll_after_id = self.root.after(POLL_INTERVAL_SECONDS * 1000, self._periodic_windows_poll)
 
     def action_verify_all(self):
         def done(result, err):
@@ -344,9 +350,24 @@ class ClashTrayApp:
         self.root.withdraw()
 
     def quit_app(self):
+        if not self._running:
+            return
         self._running = False
+        for after_id in (self._drain_after_id, self._poll_after_id):
+            if after_id:
+                try:
+                    self.root.after_cancel(after_id)
+                except Exception:
+                    pass
         self.tray.stop()
-        self.root.destroy()
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def run(self):
         self.root.mainloop()

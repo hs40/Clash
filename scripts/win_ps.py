@@ -1,6 +1,7 @@
 """Windows PowerShell 安全执行、JSON 列表解析与进程完整性检测。"""
 
 import json
+import os
 import subprocess
 
 from yaml_io import PlatformError
@@ -27,6 +28,24 @@ def ps_quote(value):
     return "'%s'" % text
 
 
+def hidden_subprocess_kwargs():
+    """在 Windows 上抑制控制台子进程创建可见窗口，避免后台刷新抢占焦点。"""
+    if os.name != "nt":
+        return {}
+    kwargs = {}
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        kwargs["creationflags"] = create_no_window
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    startf_use_showwindow = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    if startupinfo_cls is not None and startf_use_showwindow:
+        si = startupinfo_cls()
+        si.dwFlags |= startf_use_showwindow
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def default_powershell(script, timeout=DEFAULT_PS_TIMEOUT, error_cls=PlatformError):
     """以无配置文件、非交互模式执行 PowerShell 并强制超时。"""
     try:
@@ -35,6 +54,8 @@ def default_powershell(script, timeout=DEFAULT_PS_TIMEOUT, error_cls=PlatformErr
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
@@ -45,6 +66,7 @@ def default_powershell(script, timeout=DEFAULT_PS_TIMEOUT, error_cls=PlatformErr
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         raise error_cls("powershell 执行超时（%.1fs）" % timeout) from exc
@@ -111,6 +133,7 @@ def integrity_level(runner=None, timeout=10.0, error_cls=PlatformError):
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                **hidden_subprocess_kwargs(),
             )
     except subprocess.TimeoutExpired as exc:
         raise error_cls("读取进程完整性级别超时") from exc
