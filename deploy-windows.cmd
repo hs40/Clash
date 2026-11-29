@@ -8,7 +8,8 @@ set "PYTHONIOENCODING=utf-8"
 whoami /groups | findstr /C:"S-1-16-12288" /C:"S-1-16-16384" >nul 2>&1
 if errorlevel 1 (
     echo Requesting administrator privileges...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    set "CLASH_SELF_PATH=%~f0"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:CLASH_SELF_PATH -Verb RunAs"
     exit /b
 )
 
@@ -23,7 +24,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-.venv\Scripts\python.exe scripts\platform.py deploy --platform windows --apply
+.venv\Scripts\python.exe scripts\clash_platform.py deploy --platform windows --apply %*
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" echo Deploy failed with exit code %RC%. See report above.

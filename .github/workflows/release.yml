@@ -11,6 +11,7 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       PYTHONUTF8: "1"
     steps:
@@ -27,17 +28,42 @@ jobs:
       - name: Build release packages
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:GITHUB_REF_NAME
           if (-not $version.StartsWith("v")) {
             throw "发布标签必须以 v 开头：$version"
           }
           python scripts/release.py --version $version --out release
           python scripts/release.py --verify "release/$($version.Substring(1))"
+      - name: Verify release configs with Mihomo -t
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          New-Item -ItemType Directory -Force .tmp_mihomo, .tmp_mihomo_test | Out-Null
+          $url = (python -c "import yaml; print(yaml.safe_load(open('security/mihomo.yaml', encoding='utf-8'))['url'])").Trim()
+          $exe = (python -c "import yaml; print(yaml.safe_load(open('security/mihomo.yaml', encoding='utf-8'))['executable'])").Trim()
+          Invoke-WebRequest -Uri $url -OutFile .tmp_mihomo/mihomo.zip
+          python scripts/check_mihomo.py --archive .tmp_mihomo/mihomo.zip
+          Expand-Archive -Path .tmp_mihomo/mihomo.zip -DestinationPath .tmp_mihomo/extracted -Force
+          $binary = Join-Path ".tmp_mihomo/extracted" $exe
+          python scripts/check_mihomo.py --binary $binary
+          $geoUrl = (python -c "import yaml; print(yaml.safe_load(open('security/geoip.yaml', encoding='utf-8'))['url'])").Trim()
+          $geoFile = (python -c "import yaml; print(yaml.safe_load(open('security/geoip.yaml', encoding='utf-8'))['filename'])").Trim()
+          $geoPath = Join-Path ".tmp_mihomo_test" $geoFile
+          Invoke-WebRequest -Uri $geoUrl -OutFile $geoPath
+          python scripts/check_mihomo.py --geoip $geoPath
+          & $binary -t -f "release/$ver/windows/config.yaml" -d .tmp_mihomo_test
+          & $binary -t -f "release/$ver/openclash/config.yaml" -d .tmp_mihomo_test
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:GITHUB_REF_NAME
           $dir = "release/" + $version.Substring(1)
           $notes = Join-Path $dir "RELEASE-NOTES.md"

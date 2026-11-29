@@ -281,8 +281,9 @@ class ApplyTest(unittest.TestCase):
             manifest = json.loads((Path(tmp) / "openclash.json").read_text(encoding="utf-8"))
         commands = "\n".join(ssh.calls)
         self.assertNotIn("mv /etc/openclash/config/.clash-platform.yaml.tmp", commands)
-        self.assertIn("uci set openclash.config.config_path=/etc/openclash/config/FIB.yaml", commands)
-        self.assertIn("rm -f /etc/openclash/config/clash-platform.yaml", commands)
+        self.assertIn("rm -f /etc/openclash/config/.clash-platform.yaml.tmp", commands)
+        # 未切换 UCI/未替换目标文件前，不得无谓重启 OpenClash。
+        self.assertNotIn("/etc/init.d/openclash restart", commands)
         self.assertFalse(manifest["new_exists"])
 
 
@@ -318,7 +319,9 @@ class ProxyAuthTest(unittest.TestCase):
     def test_local_curl_reads_auth_from_stdin(self):
         command = platform_openclash._local_http_command()
         self.assertIn("read -r auth", command)
-        self.assertIn('--proxy-user "$auth"', command)
+        self.assertIn('-K -', command)
+        self.assertIn('proxy-user = "%s"', command)
+        self.assertNotIn("--proxy-user", command)
         self.assertNotIn("alice:s3cr3t", command)
 
 

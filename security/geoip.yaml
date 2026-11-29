@@ -1,0 +1,5 @@
+# CI / Release 离线校验使用的 Country.mmdb 固定清单（SHA-256 锁定）。
+# 2026-11-29 上游 latest 更新，同步更新固定 SHA-256。
+url: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb
+filename: Country.mmdb
+sha256: 6c3ca78dadf2477261ea6addf632682bcfc1ab5924bb4c30eb28c37c828e3373

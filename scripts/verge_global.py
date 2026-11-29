@@ -2,70 +2,72 @@
 
 设计约束（2026-11-11 负责人确认）：
 - Merge 只写 profile.store-selected 与两个 inline Provider，不写节点/策略组/规则。
-- Script 对当前订阅的 inline 节点做地区识别，生成固定 13 组、27 条规则与 MVP DNS。
+- Script 对当前订阅的 inline 节点做地区识别，生成固定 13 组、规则与 MVP DNS。
+- 策略组契约（图标、测速参数、回退链）以 configs/common/proxy-groups.yaml 为单一真相源。
 - Script 不写 tun / external-controller / secret，这三个键由 Verge 注入并原样保留。
 - 坏节点在运行时静态过滤；预检发现的额外坏节点写入 MVP_EXCLUDED 标记块。
 """
 
 import json
+import re
 from pathlib import Path
+from types import MappingProxyType
 
 import yaml
 
 from build import ConfigError, compile_rules
 from icons import IconError, load_icons
 from providers import ProviderError, load_provider_lock, render_rule_providers
-from regions import OTHER_GROUP, REGION_GROUPS, REGION_KEYWORDS
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
+from regions import REGION_GROUPS, REGION_KEYWORDS
+from yaml_io import REPO_ROOT, load_yaml_dict
 
 AI_GROUPS = ("OpenAI", "Claude", "Cursor")
-GROUP_ORDER = [
+GROUP_ORDER = (
     "PROXY", "Google", "OpenAI", "Claude", "Cursor", "自动选择",
-] + list(REGION_GROUPS)
+) + REGION_GROUPS
 PROVIDER_NAMES = ("geosite-cn", "geosite-private")
-URL_TEST = "https://www.gstatic.com/generate_204"
-
-# 策略组 → assets/icons 下的图标名（2026-11-14 负责人确认）。
-GROUP_ICONS = {
-    "PROXY": "proxy",
-    "Google": "google",
-    "OpenAI": "openai",
-    "Claude": "claude",
-    "Cursor": "cursor",
-    "自动选择": "auto",
-    "香港节点": "hk",
-    "台湾节点": "tw",
-    "日本节点": "jp",
-    "韩国节点": "kr",
-    "狮城节点": "sg",
-    "美国节点": "us",
-    "其他节点": "other",
-}
-
-# OpenAI 的 fallback 顺序（2026-11-14 负责人确认）。
-OPENAI_FALLBACK = ("美国节点", "狮城节点", "日本节点", "韩国节点")
 
 
-def _read_yaml(path):
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ConfigError("无法读取 %s：%s" % (path, exc)) from exc
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ConfigError("%s：YAML 解析失败：%s" % (path, exc)) from exc
-    if not isinstance(data, dict):
-        raise ConfigError("%s：顶层必须是映射" % path)
-    return data
+def _load_group_specs(root=REPO_ROOT):
+    """从 configs/common/proxy-groups.yaml 读取策略组单一真相源。"""
+    path = Path(root) / "configs" / "common" / "proxy-groups.yaml"
+    data = load_yaml_dict(path, unique_keys=True, error_cls=ConfigError)
+    groups = data.get("proxy-groups")
+    if not isinstance(groups, list) or not groups:
+        raise ConfigError("%s：缺少非空 proxy-groups 列表" % path)
+    by_name = {}
+    for group in groups:
+        if isinstance(group, dict) and group.get("name"):
+            by_name[group["name"]] = group
+    missing = [name for name in GROUP_ORDER if name not in by_name]
+    if missing:
+        raise ConfigError("%s：缺少策略组：%s" % (path, "、".join(missing)))
+    return by_name
+
+
+_DEFAULT_SPECS = _load_group_specs(REPO_ROOT)
+URL_TEST = _DEFAULT_SPECS["自动选择"]["url"]
+GROUP_ICONS = MappingProxyType(
+    {name: _DEFAULT_SPECS[name]["icon"] for name in GROUP_ORDER}
+)
+OPENAI_FALLBACK = tuple(_DEFAULT_SPECS["OpenAI"]["proxies"])
+GOOGLE_FALLBACK = tuple(_DEFAULT_SPECS["Google"]["proxies"])
+
+
+def _js_json(value):
+    """序列化可安全内嵌进 JavaScript 源码的 JSON（转义 U+2028/U+2029）。"""
+    return (
+        json.dumps(value, ensure_ascii=False, indent=2)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def build_merge(root=REPO_ROOT):
     """生成全局 Merge.yaml 文本。"""
     root = Path(root)
     try:
-        lock = load_provider_lock(root)
+        lock = load_provider_lock(root, verify_snapshots=False)
         providers = render_rule_providers(lock, root)
     except ProviderError as exc:
         raise ConfigError(str(exc)) from exc
@@ -91,25 +93,22 @@ def build_merge(root=REPO_ROOT):
     )
 
 
-def _javascript_const(name, value):
-    return "const %s = %s;\n" % (
-        name,
-        json.dumps(value, ensure_ascii=False, indent=2),
-    )
-
-
 def load_rules(root=REPO_ROOT):
     """读取并编译仓库规则；供 Script 生成与部署校验共用。"""
-    data = _read_yaml(Path(root) / "configs" / "common" / "rules.yaml")
+    data = load_yaml_dict(
+        Path(root) / "configs" / "common" / "rules.yaml",
+        unique_keys=True,
+        error_cls=ConfigError,
+    )
     return compile_rules(data.get("rules"), set(GROUP_ORDER), set(PROVIDER_NAMES))
 
 
-def _rules_for_root(root):
-    return load_rules(root)
-
-
 def _dns_for_root(root):
-    data = _read_yaml(Path(root) / "configs" / "common" / "dns.yaml")
+    data = load_yaml_dict(
+        Path(root) / "configs" / "common" / "dns.yaml",
+        unique_keys=True,
+        error_cls=ConfigError,
+    )
     dns = data.get("dns")
     if not isinstance(dns, dict):
         raise ConfigError("dns.yaml：缺少 dns 映射")
@@ -130,7 +129,7 @@ def _exclusion_block(exclusions):
         ):
             raise ConfigError("exclusions[%r] 必须是非空节点名列表" % profile)
         clean[profile] = sorted(set(names))
-    encoded = json.dumps(clean, ensure_ascii=False, indent=2)
+    encoded = _js_json(clean)
     return (
         "/* MVP-EXCLUDED-BEGIN */\n"
         "var MVP_EXCLUDED = %s;\n"
@@ -142,10 +141,10 @@ _SCRIPT_TEMPLATE = r"""
 /* Generated by hs40/Clash; do not edit by hand. */
 
 __EXCLUSIONS__
-const MVP_GROUP_ORDER = __GROUP_ORDER__;
 const MVP_REGION_GROUPS = __REGION_GROUPS__;
 const MVP_REGION_KEYWORDS = __REGION_KEYWORDS__;
 const MVP_AI_GROUPS = __AI_GROUPS__;
+const MVP_GOOGLE_FALLBACK = __GOOGLE_FALLBACK__;
 const MVP_OPENAI_FALLBACK = __OPENAI_FALLBACK__;
 const MVP_GROUP_ICONS = __GROUP_ICONS__;
 const MVP_RULES = __RULES__;
@@ -231,7 +230,7 @@ function buildGroups(proxies) {
     url: MVP_URL_TEST,
     interval: 300,
     icon: MVP_GROUP_ICONS["Google"],
-    proxies: ["美国节点", "狮城节点", "日本节点", "香港节点"],
+    proxies: MVP_GOOGLE_FALLBACK.slice(),
   });
   for (let i = 0; i < MVP_AI_GROUPS.length; i += 1) {
     const aiGroup = MVP_AI_GROUPS[i];
@@ -320,41 +319,39 @@ function main(config, profileName) {
 }
 """
 
+_PLACEHOLDER_RE = re.compile(
+    r"__(?:EXCLUSIONS|REGION_GROUPS|REGION_KEYWORDS|AI_GROUPS|"
+    r"GOOGLE_FALLBACK|OPENAI_FALLBACK|GROUP_ICONS|RULES|DNS|PROVIDERS|URL_TEST)__"
+)
+
 
 def build_script(root=REPO_ROOT, exclusions=None):
-    """生成全局 Script.js 文本；exclusions 写入可审计标记块。"""
+    """生成全局 Script.js 文本；单趟正则替换防止不可信节点名二次注入。"""
     root = Path(root)
-    rules = _rules_for_root(root)
+    rules = load_rules(root)
     dns = _dns_for_root(root)
+    specs = _load_group_specs(root) if (root / "configs" / "common" / "proxy-groups.yaml").is_file() else _DEFAULT_SPECS
     keyword_map = {
         name: list(REGION_KEYWORDS.get(name, ())) for name in REGION_GROUPS
     }
+    icon_names = {name: specs[name]["icon"] for name in GROUP_ORDER}
     try:
-        icon_map = load_icons(GROUP_ICONS.values(), root)
+        icon_map = load_icons(icon_names.values(), root)
     except IconError as exc:
         raise ConfigError("策略组图标不可用：%s" % exc) from exc
-    group_icons = {name: icon_map[icon] for name, icon in GROUP_ICONS.items()}
+    group_icons = {name: icon_map[icon] for name, icon in icon_names.items()}
     replacements = {
         "__EXCLUSIONS__": _exclusion_block(exclusions).rstrip("\n"),
-        "__GROUP_ORDER__": _javascript_const("_", list(GROUP_ORDER)).split(" = ", 1)[1].rstrip(";\n"),
-        "__REGION_GROUPS__": _javascript_const("_", list(REGION_GROUPS)).split(" = ", 1)[1].rstrip(";\n"),
-        "__REGION_KEYWORDS__": _javascript_const("_", keyword_map).split(" = ", 1)[1].rstrip(";\n"),
-        "__AI_GROUPS__": _javascript_const("_", list(AI_GROUPS)).split(" = ", 1)[1].rstrip(";\n"),
-        "__OPENAI_FALLBACK__": _javascript_const("_", list(OPENAI_FALLBACK)).split(" = ", 1)[1].rstrip(";\n"),
-        "__GROUP_ICONS__": _javascript_const("_", group_icons).split(" = ", 1)[1].rstrip(";\n"),
-        "__RULES__": _javascript_const("_", rules).split(" = ", 1)[1].rstrip(";\n"),
-        "__DNS__": _javascript_const("_", dns).split(" = ", 1)[1].rstrip(";\n"),
-        "__PROVIDERS__": _javascript_const("_", list(PROVIDER_NAMES)).split(" = ", 1)[1].rstrip(";\n"),
-        "__URL_TEST__": json.dumps(URL_TEST),
+        "__REGION_GROUPS__": _js_json(list(REGION_GROUPS)),
+        "__REGION_KEYWORDS__": _js_json(keyword_map),
+        "__AI_GROUPS__": _js_json(list(AI_GROUPS)),
+        "__GOOGLE_FALLBACK__": _js_json(list(specs["Google"]["proxies"])),
+        "__OPENAI_FALLBACK__": _js_json(list(specs["OpenAI"]["proxies"])),
+        "__GROUP_ICONS__": _js_json(group_icons),
+        "__RULES__": _js_json(rules),
+        "__DNS__": _js_json(dns),
+        "__PROVIDERS__": _js_json(list(PROVIDER_NAMES)),
+        "__URL_TEST__": _js_json(specs["自动选择"]["url"]),
     }
-    text = _SCRIPT_TEMPLATE
-    for key, value in replacements.items():
-        text = text.replace(key, value)
-    if "__" in text.replace("__EXCLUSIONS__", ""):
-        # 只允许模板中不存在的占位符；避免漏替换后生成运行时语法错误。
-        leftovers = [
-            token for token in replacements if token in text
-        ]
-        if leftovers:
-            raise ConfigError("Script 模板占位符未替换：%s" % ", ".join(leftovers))
+    text = _PLACEHOLDER_RE.sub(lambda m: replacements[m.group(0)], _SCRIPT_TEMPLATE)
     return text.lstrip("\n")

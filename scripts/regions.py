@@ -9,8 +9,9 @@
 """
 
 import re
+from types import MappingProxyType
 
-REGION_GROUPS = [
+REGION_GROUPS = (
     "香港节点",
     "台湾节点",
     "日本节点",
@@ -18,35 +19,59 @@ REGION_GROUPS = [
     "狮城节点",
     "美国节点",
     "其他节点",
-]
+)
 
 OTHER_GROUP = "其他节点"
 
 # 顺序即匹配优先级；「其他节点」是兜底组，不参与关键词匹配。
-REGION_KEYWORDS = {
-    "香港节点": ("香港", "HK", "Hong Kong"),
-    "台湾节点": ("台湾", "台北", "台灣", "TW"),
-    "日本节点": ("日本", "东京", "大阪", "JP"),
-    "韩国节点": ("韩国", "首尔", "韓國", "KR"),
-    "狮城节点": ("新加坡", "狮城", "獅城", "SG"),
-    "美国节点": ("美国", "美國", "洛杉矶", "圣何塞", "纽约", "US", "USA"),
-}
+REGION_KEYWORDS = MappingProxyType(
+    {
+        "香港节点": ("香港", "HK", "Hong Kong"),
+        "台湾节点": ("台湾", "台北", "台灣", "TW"),
+        "日本节点": ("日本", "东京", "大阪", "JP"),
+        "韩国节点": ("韩国", "首尔", "韓國", "KR"),
+        "狮城节点": ("新加坡", "狮城", "獅城", "SG"),
+        "美国节点": ("美国", "美國", "洛杉矶", "圣何塞", "纽约", "US", "USA"),
+    }
+)
 
 
-def _matches(name, keyword):
-    """中文关键词按子串匹配；ASCII 关键词按整词匹配，避免 RUSSIA 命中 US。"""
+def ascii_word_pattern(keyword):
+    """构造 ASCII 整词匹配正则片段（前后不得紧邻英文字母）。"""
+    return r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(keyword)
+
+
+def keyword_regex_token(keyword):
+    """返回单个关键词用于正则拼接的片段（ASCII 用整词边界，非 ASCII 原样转义）。"""
     if keyword.isascii():
-        pattern = r"(?<![A-Za-z])%s(?![A-Za-z])" % re.escape(keyword)
-        return re.search(pattern, name, re.IGNORECASE) is not None
-    return keyword in name
+        return ascii_word_pattern(keyword)
+    return re.escape(keyword)
+
+
+_COMPILED_MATCHERS = tuple(
+    (
+        group,
+        tuple(
+            (True, re.compile(ascii_word_pattern(kw), re.IGNORECASE))
+            if kw.isascii()
+            else (False, kw)
+            for kw in REGION_KEYWORDS.get(group, ())
+        ),
+    )
+    for group in REGION_GROUPS
+    if group in REGION_KEYWORDS
+)
 
 
 def classify_node(name):
     """返回节点所属的地区入口名称；无法识别时返回「其他节点」。"""
     if not isinstance(name, str) or not name:
         return OTHER_GROUP
-    for group in REGION_GROUPS:
-        for keyword in REGION_KEYWORDS.get(group, ()):
-            if _matches(name, keyword):
+    for group, matchers in _COMPILED_MATCHERS:
+        for is_regex, matcher in matchers:
+            if is_regex:
+                if matcher.search(name) is not None:
+                    return group
+            elif matcher in name:
                 return group
     return OTHER_GROUP

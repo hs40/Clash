@@ -4,7 +4,6 @@
 切换与回滚。完整真实配置只留在内存和设备 root-only 备份，不写入本地报告。
 """
 
-import json
 import os
 import shlex
 import time
@@ -16,28 +15,23 @@ import yaml
 import build
 import platform_diff
 import platform_probe
+import platform_state
 import platform_verify
-from platform_ssh import SshError
+from platform_ssh import DEFAULT_HOST, SshError, _check_remote_path
 from verge_preflight import PreflightError, filter_bad_short_ids
+from yaml_io import PlatformError, load_yaml_dict
 
-HOST = "192.168.2.10"
 NEW_CONFIG = "/etc/openclash/config/clash-platform.yaml"
 BACKUP_ROOT = "/etc/openclash/platform-backups"
 CORE = "/etc/openclash/core/clash_meta"
 COUNTRY_MMDB = "/etc/openclash/Country.mmdb"
-TEST_DIR = "/tmp/clash-platform-test"
 TEMP_CONFIG = "/etc/openclash/config/.clash-platform.yaml.tmp"
 PORT = 7893
-PROXY = "http://192.168.2.10:%d" % PORT
 PROXY_AUTH_ENV = "CLASH_PROXY_AUTH"
 
 
-class OpenClashError(Exception):
+class OpenClashError(PlatformError):
     """OpenClash 规划、备份、切换或校验失败。"""
-
-    def __init__(self, message, restored=None):
-        super().__init__(message)
-        self.restored = restored
 
 
 def _run(ssh, command, timeout=None, input_text=None):
@@ -49,6 +43,21 @@ def _run(ssh, command, timeout=None, input_text=None):
 
 def _quote(path):
     return shlex.quote(path)
+
+
+def _validate_remote_path(path):
+    try:
+        return _check_remote_path(path)
+    except SshError as exc:
+        raise OpenClashError(str(exc)) from exc
+
+
+def _ssh_host(ssh):
+    return getattr(ssh, "host", None) or DEFAULT_HOST
+
+
+def _proxy_url(ssh):
+    return "http://%s:%d" % (_ssh_host(ssh), PORT)
 
 
 def read_state(ssh):
@@ -79,20 +88,16 @@ fi
     state["config_path"] = state.get("CONFIG_PATH") or ""
     if not state["config_path"]:
         raise OpenClashError("OpenClash 未设置 config_path")
+    _validate_remote_path(state["config_path"])
     return state
 
 
 def load_node_source(path):
     """读取负责人指定的 FIB profile；只接受内联 proxies。"""
-    path = Path(path)
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as exc:
+        data = load_yaml_dict(Path(path), unique_keys=False, error_cls=OpenClashError)
+    except OpenClashError as exc:
         raise OpenClashError("无法读取节点来源 %s：%s" % (path, exc)) from exc
-    except yaml.YAMLError as exc:
-        raise OpenClashError("节点来源 YAML 解析失败：%s" % exc) from exc
-    if not isinstance(data, dict):
-        raise OpenClashError("节点来源顶层必须是映射")
     if data.get("proxy-providers"):
         raise OpenClashError("节点来源含 proxy-providers；平台只接受内联 proxies")
     proxies = data.get("proxies")
@@ -154,31 +159,21 @@ def plan_openclash(root, node_source, ssh, builder=None):
 
 
 def _remote_backup_path(backup_dir):
-    return "%s/%s" % (BACKUP_ROOT, Path(backup_dir).name)
-
-
-def _write_json(path, data):
-    Path(path).write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8", newline="\n",
-    )
-
-
-def _read_json(path):
-    path = Path(path)
-    if not path.is_file():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    name = Path(backup_dir).name
+    if not name or name in (".", ".."):
+        raise OpenClashError("非法的备份目录名：%r" % (str(backup_dir),))
+    return _validate_remote_path("%s/%s" % (BACKUP_ROOT, name))
 
 
 def _backup_remote(ssh, state, backup_dir):
     remote = _remote_backup_path(backup_dir)
-    _run(ssh, "mkdir -p %s && chmod 700 %s" % (_quote(remote), _quote(remote)))
-    _run(ssh, "cp -p %s %s/current.yaml && chmod 600 %s/current.yaml" % (
-        _quote(state["config_path"]), _quote(remote), _quote(remote)
+    config_path = _validate_remote_path(state["config_path"])
+    _run(ssh, "umask 077 && mkdir -p %s && chmod 700 %s" % (_quote(remote), _quote(remote)))
+    _run(ssh, "umask 077 && cp -p %s %s/current.yaml && chmod 600 %s/current.yaml" % (
+        _quote(config_path), _quote(remote), _quote(remote)
     ))
     if state.get("new_exists"):
-        _run(ssh, "cp -p %s %s/previous-platform.yaml && chmod 600 %s/previous-platform.yaml" % (
+        _run(ssh, "umask 077 && cp -p %s %s/previous-platform.yaml && chmod 600 %s/previous-platform.yaml" % (
             _quote(NEW_CONFIG), _quote(remote), _quote(remote)
         ))
     return remote
@@ -203,7 +198,6 @@ def _listening_ports(text):
 
 
 def _port_open(ssh, port=PORT):
-    # iStoreOS 的 BusyBox 没有 ss；直接读 /proc/net/tcp 更可靠。
     output = _run(ssh, "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true")
     return port in _listening_ports(output)
 
@@ -237,11 +231,7 @@ def _wait_config_process(ssh, timeout=60, sleep=time.sleep):
 
 
 def _proxy_auth(environ=None):
-    """只读一次性环境变量；仅在内存中使用，绝不写入磁盘或报告。
-
-    环境变量由负责人在部署终端临时设置，平台不读取设备 UCI 中的认证，
-    也不把凭据拼进 SSH 命令、命令行参数或日志。
-    """
+    """只读一次性环境变量；仅在内存中使用，绝不写入磁盘或报告。"""
     source = os.environ if environ is None else environ
     value = source.get(PROXY_AUTH_ENV, "")
     return value or None
@@ -249,32 +239,31 @@ def _proxy_auth(environ=None):
 
 def _test_config(ssh):
     command = (
-        "mkdir -p %s; cp -f %s %s/Country.mmdb 2>/dev/null || true; "
-        "%s -t -f %s -d %s"
-        % (_quote(TEST_DIR), _quote(COUNTRY_MMDB), _quote(TEST_DIR),
-           _quote(CORE), _quote(TEMP_CONFIG), _quote(TEST_DIR))
+        "umask 077 && testdir=$(mktemp -d /etc/openclash/.platform-test.XXXXXX) && "
+        "trap 'rm -rf \"$testdir\"' EXIT; "
+        "cp -f %s \"$testdir/Country.mmdb\" 2>/dev/null || true; "
+        "%s -t -f %s -d \"$testdir\""
+        % (_quote(COUNTRY_MMDB), _quote(CORE), _quote(TEMP_CONFIG))
     )
     return _run(ssh, command, timeout=120)
 
 
 def _restore_remote(ssh, manifest):
-    remote = manifest["remote_backup"]
+    remote = _validate_remote_path(manifest.get("remote_backup"))
+    old_config_path = _validate_remote_path(manifest.get("old_config_path"))
     if manifest.get("new_exists"):
-        _run(ssh, "cp -p %s/previous-platform.yaml %s && chmod 600 %s" % (
+        _run(ssh, "umask 077 && cp -p %s/previous-platform.yaml %s && chmod 600 %s" % (
             _quote(remote), _quote(NEW_CONFIG), _quote(NEW_CONFIG)
         ))
     else:
         _run(ssh, "rm -f %s" % _quote(NEW_CONFIG))
-    _run(ssh, "uci set openclash.config.config_path=%s" % _quote(manifest["old_config_path"]))
+    _run(ssh, "uci set openclash.config.config_path=%s" % _quote(old_config_path))
     _run(ssh, "uci commit openclash")
     _restart(ssh)
 
 
 def apply_openclash(ssh, plan, backup_dir, verify_timeout=60, sleep=time.sleep):
-    """上传临时文件 -> mihomo -t -> 原子替换 -> UCI 切换 -> 重启验收。
-
-    任何失败都恢复旧 config_path 和旧文件；旧 FIB 配置从未被写。
-    """
+    """上传临时文件 -> mihomo -t -> 原子替换 -> UCI 切换 -> 重启验收。"""
     backup_dir = Path(backup_dir)
     built = plan["built"]
     state = plan["state"]
@@ -285,14 +274,17 @@ def apply_openclash(ssh, plan, backup_dir, verify_timeout=60, sleep=time.sleep):
         "old_config_path": state["config_path"],
         "old_sha": state.get("CURRENT_SHA"),
         "new_exists": bool(state.get("new_exists")),
-        "new_sha": build_hash(built["text"]),
+        "new_sha": platform_diff.sha256_text(built["text"]),
         "target": NEW_CONFIG,
     }
-    _write_json(backup_dir / "openclash.json", manifest)
+    platform_state.write_json(backup_dir / "openclash.json", manifest)
 
     changed = False
     try:
-        ssh.put_file(TEMP_CONFIG, built["text"])
+        try:
+            ssh.put_file(TEMP_CONFIG, built["text"], private=True)
+        except TypeError:
+            ssh.put_file(TEMP_CONFIG, built["text"])
         _run(ssh, "chmod 600 %s" % _quote(TEMP_CONFIG))
         output = _test_config(ssh)
         _run(ssh, "mv %s %s && chmod 600 %s" % (
@@ -311,7 +303,8 @@ def apply_openclash(ssh, plan, backup_dir, verify_timeout=60, sleep=time.sleep):
         restore_error = None
         try:
             _run(ssh, "rm -f %s" % _quote(TEMP_CONFIG))
-            _restore_remote(ssh, manifest)
+            if changed:
+                _restore_remote(ssh, manifest)
             restored = True
         except Exception as restore_exc:
             restore_error = str(restore_exc)
@@ -332,13 +325,9 @@ def apply_openclash(ssh, plan, backup_dir, verify_timeout=60, sleep=time.sleep):
     }
 
 
-def build_hash(text):
-    return platform_diff.sha256_text(text)
-
-
 def rollback_openclash(ssh, backup_dir):
     """按本机清单恢复设备旧 config_path 和旧文件，再重启 OpenClash。"""
-    manifest = _read_json(Path(backup_dir) / "openclash.json")
+    manifest = platform_state.read_json(Path(backup_dir) / "openclash.json", missing_ok=True)
     if not manifest:
         raise OpenClashError("备份目录缺少 openclash.json：%s" % backup_dir)
     _restore_remote(ssh, manifest)
@@ -349,22 +338,24 @@ def rollback_openclash(ssh, backup_dir):
 def status_openclash(ssh):
     state = read_state(ssh)
     state["port_open"] = _port_open(ssh, PORT)
+    state["ok"] = bool(state["config_path"] and state["port_open"])
     return state
 
 
 def _local_http_command():
-    """设备本机 curl；认证经 stdin 传入，不出现在命令行参数或进程列表里。"""
+    """设备本机 curl；认证通过 curl -K - 经 stdin 传入，绝不出现在命令行或 /proc/cmdline。"""
     return (
         'IFS= read -r auth; '
         'if command -v curl >/dev/null 2>&1; then '
         'if [ -n "$auth" ]; then '
+        f'printf \'proxy-user = "%s"\\n\' "$auth" | '
         f'curl -s -o /dev/null -w "%{{http_code}}" --max-time 8 '
-        f'-x http://127.0.0.1:{PORT} --proxy-user "$auth" '
-        'https://www.gstatic.com/generate_204; '
+        f'-x http://127.0.0.1:{PORT} -K - '
+        f'{platform_probe.GSTATIC_URL}; '
         'else '
         f'curl -s -o /dev/null -w "%{{http_code}}" --max-time 8 '
         f'-x http://127.0.0.1:{PORT} '
-        'https://www.gstatic.com/generate_204; '
+        f'{platform_probe.GSTATIC_URL}; '
         'fi; else echo NO_CURL; fi'
     )
 
@@ -373,6 +364,8 @@ def verify_openclash(ssh, http_check=None, dns_query=None, ip_info=None,
                      dns_attempts=3, dns_sleep=time.sleep):
     """Q24 可自动观测项；真实 LAN 客户端/WebRTC/重启观察仍为人工项。"""
     auth = _proxy_auth()
+    host = _ssh_host(ssh)
+    proxy_url = _proxy_url(ssh)
     port = _port_open(ssh, PORT)
     try:
         local_status = _run(
@@ -387,7 +380,7 @@ def verify_openclash(ssh, http_check=None, dns_query=None, ip_info=None,
     if http_check is None:
         try:
             code = platform_probe.http_status(
-                "https://www.gstatic.com/generate_204", proxy=PROXY,
+                platform_probe.GSTATIC_URL, proxy=proxy_url,
                 proxy_auth=auth,
             )
         except Exception as exc:
@@ -397,13 +390,13 @@ def verify_openclash(ssh, http_check=None, dns_query=None, ip_info=None,
     else:
         http = http_check
     query = dns_query or (lambda name, server: platform_probe.dns_query(
-        name, "192.168.2.10", 53
+        name, host, 53
     ))
     dns = None
     for attempt in range(max(1, dns_attempts)):
         dns = platform_verify.dns_no_leak(
             query,
-            fake_server="192.168.2.10",
+            fake_server=host,
             lan_server=None,
             public_server=None,
         )
@@ -413,7 +406,7 @@ def verify_openclash(ssh, http_check=None, dns_query=None, ip_info=None,
             dns_sleep(1)
     try:
         info = ip_info() if ip_info is not None else platform_probe.public_ip_info(
-            proxy=PROXY, proxy_auth=auth
+            proxy=proxy_url, proxy_auth=auth
         )
     except Exception as exc:
         info = {"error": str(exc)}

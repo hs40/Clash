@@ -1,36 +1,41 @@
-"""平台验证探针：DNS、HTTP、出口 IP、端口。
+"""平台验证探针：DNS、HTTP、出口 IP。
 
 真实部署只使用这些函数；unittest 用 fake opener/socket，不访问真实网络。
 """
 
-import base64
 import ipaddress
 import json
+import secrets
 import socket
 import struct
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from yaml_io import PlatformError
 
 IPINFO_URL = "https://ipinfo.io/json"
 GSTATIC_URL = "https://www.gstatic.com/generate_204"
 FAKE_IP_RANGE = "198.18.0.0/16"
 REGION_COUNTRIES = {
-    "香港节点": {"HK"},
-    "台湾节点": {"TW"},
-    "日本节点": {"JP"},
-    "韩国节点": {"KR"},
-    "狮城节点": {"SG"},
-    "美国节点": {"US"},
+    "香港节点": frozenset({"HK"}),
+    "台湾节点": frozenset({"TW"}),
+    "日本节点": frozenset({"JP"}),
+    "韩国节点": frozenset({"KR"}),
+    "狮城节点": frozenset({"SG"}),
+    "美国节点": frozenset({"US"}),
 }
 
 
-class ProbeError(Exception):
+class ProbeError(PlatformError):
     """探针超时、协议错误或结果不可解析。"""
 
 
-def build_dns_query(name, qtype=1, txid=0x1234):
+def build_dns_query(name, qtype=1, txid=None):
     if not name or ".." in name:
         raise ProbeError("非法 DNS 名称：%r" % name)
+    if txid is None:
+        txid = secrets.randbelow(65536)
     labels = []
     for label in name.rstrip(".").split("."):
         encoded = label.encode("idna")
@@ -89,6 +94,7 @@ def parse_dns_response(data):
 
 def dns_query(name, server, port=53, timeout=2.0, query=None):
     query = query or build_dns_query(name)
+    expected_txid = struct.unpack("!H", query[:2])[0] if len(query) >= 2 else None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
     try:
@@ -99,23 +105,42 @@ def dns_query(name, server, port=53, timeout=2.0, query=None):
     finally:
         sock.close()
     result = parse_dns_response(data)
+    if expected_txid is not None and result["id"] != expected_txid:
+        raise ProbeError(
+            "DNS 响应事务 ID 不匹配：期望 %d，实际 %d" % (expected_txid, result["id"])
+        )
     if result["rcode"] != 0:
         raise ProbeError("DNS 查询 %s@%s 返回 rcode=%d" % (name, server, result["rcode"]))
     return result
 
 
-def _proxy_headers(proxy_auth):
-    if not proxy_auth:
-        return {}
-    encoded = base64.b64encode(proxy_auth.encode("utf-8")).decode("ascii")
-    return {"Proxy-Authorization": "Basic " + encoded}
+def _proxy_url_with_auth(proxy, proxy_auth):
+    """将代理凭据注入代理 URL，使 urllib 仅在 CONNECT 隧道握手时发给代理，绝不泄露给源站。"""
+    if not proxy or not proxy_auth:
+        return proxy
+    user, sep, pass_value = proxy_auth.partition(":")
+    if not sep:
+        return proxy
+    parsed = urllib.parse.urlsplit(proxy)
+    if not parsed.hostname:
+        return proxy
+    userinfo = "%s:%s@" % (
+        urllib.parse.quote(user, safe=""),
+        urllib.parse.quote(pass_value, safe=""),
+    )
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    netloc = userinfo + host + (":%d" % parsed.port if parsed.port else "")
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
 
 
 def _build_opener(proxy, proxy_auth):
     handlers = []
     if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    if proxy_auth:
+        proxy_url = _proxy_url_with_auth(proxy, proxy_auth)
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    if proxy and proxy_auth:
         user, sep, pass_value = proxy_auth.partition(":")
         if sep:
             manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -125,9 +150,8 @@ def _build_opener(proxy, proxy_auth):
 
 
 def http_status(url, proxy=None, timeout=5.0, opener=None, proxy_auth=None):
-    request = urllib.request.Request(
-        url, headers=_proxy_headers(proxy_auth), method="GET"
-    )
+    # 绝不把 Proxy-Authorization 放进 Request.headers（HTTPS CONNECT 时会泄露给第三方源站）。
+    request = urllib.request.Request(url, method="GET")
     if opener is None:
         opener = _build_opener(proxy, proxy_auth)
     try:
@@ -143,10 +167,8 @@ def http_status(url, proxy=None, timeout=5.0, opener=None, proxy_auth=None):
 
 
 def public_ip_info(url=IPINFO_URL, proxy=None, timeout=15.0, opener=None,
-                    proxy_auth=None):
-    request = urllib.request.Request(
-        url, headers=_proxy_headers(proxy_auth), method="GET"
-    )
+                   proxy_auth=None):
+    request = urllib.request.Request(url, method="GET")
     if opener is None:
         opener = _build_opener(proxy, proxy_auth)
     try:
@@ -170,14 +192,6 @@ def public_ip_info(url=IPINFO_URL, proxy=None, timeout=15.0, opener=None,
         "country": str(data.get("country") or "").upper(),
         "org": str(data.get("org") or ""),
     }
-
-
-def port_open(host, port, timeout=1.0):
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def is_fake_ip(value, network=FAKE_IP_RANGE):

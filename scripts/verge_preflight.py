@@ -10,14 +10,17 @@
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
 
+from yaml_io import PlatformError, load_yaml_dict
+
 SHORT_ID_RE = re.compile(r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{16})$")
 
 
-class PreflightError(Exception):
+class PreflightError(PlatformError):
     """预检输入或 mihomo 执行失败，不能继续迁移。"""
 
 
@@ -59,47 +62,51 @@ def build_probe_config(proxies):
     }
 
 
-def run_mihomo(mihomo, config, workdir, timeout=20):
-    """执行 mihomo -t，返回 (是否成功, 合并后的输出)。"""
+def run_mihomo(mihomo, config, workdir=None, timeout=20):
+    """执行 mihomo -t，返回 (是否成功, 合并后的输出)；始终清理明文探针文件。"""
     mihomo = Path(mihomo)
     if not mihomo.is_file():
         raise PreflightError("找不到 Mihomo 内核：%s" % mihomo)
-    workdir = Path(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
-    probe = workdir / "mvp-probe.yaml"
-    probe.write_text(
-        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-        newline="\n",
-    )
-    command = [str(mihomo), "-t", "-f", str(probe), "-d", str(workdir)]
+
+    temp_ctx = None
+    if workdir is None:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="clash-preflight-")
+        target_dir = Path(temp_ctx.name)
+    else:
+        target_dir = Path(workdir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    probe = target_dir / "mvp-probe.yaml"
     try:
-        proc = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
+        probe.write_text(
+            yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
         )
-    except subprocess.TimeoutExpired:
-        raise PreflightError("mihomo -t 超时（%s）" % mihomo)
-    try:
+        command = [str(mihomo), "-t", "-f", str(probe), "-d", str(target_dir)]
+        try:
+            proc = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PreflightError("mihomo -t 超时（%s）" % mihomo) from exc
         output = proc.stdout.decode("utf-8", errors="replace")
-    except Exception:
-        output = str(proc.stdout)
-    return proc.returncode == 0, output
+        return proc.returncode == 0, output
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
 
-def preflight(profile_path, mihomo, workdir, runner=None, timeout=20):
+def preflight(profile_path, mihomo, workdir=None, runner=None, timeout=20):
     """读取单个 profile，返回预检结果；全部节点不可用时抛错。"""
-    path = Path(profile_path)
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise PreflightError("无法读取 profile：%s" % exc) from exc
-    except yaml.YAMLError as exc:
-        raise PreflightError("profile YAML 解析失败：%s" % exc) from exc
-    if not isinstance(data, dict):
-        raise PreflightError("profile 顶层必须是映射")
+    data = load_yaml_dict(Path(profile_path), unique_keys=False, error_cls=PreflightError)
     providers = data.get("proxy-providers")
     if providers:
         raise PreflightError("当前 profile 含 proxy-providers；全局脚本只支持 inline proxies")
@@ -115,9 +122,10 @@ def preflight(profile_path, mihomo, workdir, runner=None, timeout=20):
     runtime_bad = []
     usable = []
     first_output = ""
+    target_dir = Path(workdir) if workdir is not None else None
     for proxy in good:
         try:
-            ok, output = runner(mihomo, build_probe_config([proxy]), Path(workdir))
+            ok, output = runner(mihomo, build_probe_config([proxy]), target_dir)
         except PreflightError:
             raise
         except Exception as exc:
@@ -147,7 +155,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Verge profile 节点预检")
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--mihomo", required=True, type=Path)
-    parser.add_argument("--workdir", type=Path, default=Path(".tmp_verge_preflight"))
+    parser.add_argument("--workdir", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
         result = preflight(args.profile, args.mihomo, args.workdir)

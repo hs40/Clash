@@ -8,23 +8,28 @@ Provider 数据在构建时内嵌为 Mihomo 的 inline rule-provider，最终配
 import hashlib
 import re
 from pathlib import Path
+from types import MappingProxyType
 
-import yaml
+from yaml_io import REPO_ROOT, PlatformError, load_yaml_dict
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = REPO_ROOT
 
 LOCK_RELATIVE = Path("providers") / "lock.yaml"
 SNAPSHOT_ROOT = Path("providers") / "snapshots"
 
 # 固定来源白名单。新增来源必须修改代码并由负责人审查，不能只改锁文件。
-APPROVED_SOURCES = {
-    "metacubex": {
-        "owner": "MetaCubeX",
-        "repository": "meta-rules-dat",
-        "license": "GPL-3.0",
-        "ref": "meta",
-    },
-}
+APPROVED_SOURCES = MappingProxyType(
+    {
+        "metacubex": MappingProxyType(
+            {
+                "owner": "MetaCubeX",
+                "repository": "meta-rules-dat",
+                "license": "GPL-3.0",
+                "ref": "meta",
+            }
+        ),
+    }
+)
 
 SOURCE_KEYS = ("owner", "repository", "license", "approval", "ref")
 PROVIDER_KEYS = (
@@ -42,7 +47,7 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-class ProviderError(Exception):
+class ProviderError(PlatformError):
     """Provider 锁、快照或来源不满足契约。"""
 
 
@@ -52,16 +57,11 @@ def _error(detail):
 
 def _read_mapping(path):
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        _error("无法读取 %s：%s" % (path, exc))
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        _error("%s：YAML 解析失败：%s" % (path, exc))
-    if not isinstance(data, dict):
-        _error("%s：顶层必须是映射" % path)
-    return data
+        return load_yaml_dict(path, unique_keys=True, error_cls=ProviderError)
+    except ProviderError as exc:
+        if str(exc).startswith("providers："):
+            raise
+        _error(str(exc))
 
 
 def _safe_relative(value, field):
@@ -105,8 +105,8 @@ def _validate_source(name, source):
         _error("来源 %r 缺少 approval（负责人批准记录）" % name)
 
 
-def verify_provider_snapshot(entry, root):
-    """校验一个 Provider 快照的路径、字节数和 SHA-256，返回快照路径。"""
+def read_verified_snapshot(entry, root):
+    """单次读取并校验快照路径、字节数与 SHA-256，返回 (path, bytes)。"""
     if not isinstance(entry, dict):
         _error("Provider 条目必须是映射")
     path = _snapshot_path(entry, root)
@@ -133,11 +133,17 @@ def verify_provider_snapshot(entry, root):
             "快照 SHA-256 不匹配：期望 %s，实际 %s（%s）"
             % (expected_sha, actual_sha, entry.get("snapshot"))
         )
+    return path, payload
+
+
+def verify_provider_snapshot(entry, root):
+    """校验一个 Provider 快照的路径、字节数和 SHA-256，返回快照路径。"""
+    path, _payload = read_verified_snapshot(entry, root)
     return path
 
 
-def load_provider_lock(root=ROOT):
-    """读取并校验 providers/lock.yaml，同时校验所有快照。"""
+def load_provider_lock(root=ROOT, verify_snapshots=True):
+    """读取并校验 providers/lock.yaml，默认同时校验所有快照。"""
     root = Path(root)
     path = root / LOCK_RELATIVE
     if not path.is_file():
@@ -177,7 +183,8 @@ def load_provider_lock(root=ROOT):
                 "Provider %r 的 behavior 必须是 %s"
                 % (name, "、".join(PROVIDER_BEHAVIORS))
             )
-        verify_provider_snapshot(entry, root)
+        if verify_snapshots:
+            verify_provider_snapshot(entry, root)
     return data
 
 
@@ -211,12 +218,8 @@ def parse_provider_payload(entry, data):
 
 
 def read_provider_payload(entry, root=ROOT):
-    """读取快照并返回可放入 inline payload 的条目列表。"""
-    path = verify_provider_snapshot(entry, root)
-    try:
-        data = path.read_bytes()
-    except OSError as exc:
-        _error("无法读取快照 %s：%s" % (entry.get("snapshot"), exc))
+    """单次读取校验快照并返回可放入 inline payload 的条目列表。"""
+    _path, data = read_verified_snapshot(entry, root)
     return parse_provider_payload(entry, data)
 
 

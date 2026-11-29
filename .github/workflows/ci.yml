@@ -15,6 +15,7 @@ concurrency:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       PYTHONUTF8: "1"
     steps:
@@ -51,25 +52,26 @@ jobs:
       - name: 运行测试并生成中文报告
         run: python scripts/ci_report.py --output ci-report.md
 
-      - name: 下载并校验 Mihomo v1.19.33
+      - name: 下载并校验 Mihomo
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force .tmp_mihomo, .tmp_mihomo_test | Out-Null
           $url = (python -c "import yaml; print(yaml.safe_load(open('security/mihomo.yaml', encoding='utf-8'))['url'])").Trim()
+          $exe = (python -c "import yaml; print(yaml.safe_load(open('security/mihomo.yaml', encoding='utf-8'))['executable'])").Trim()
           Invoke-WebRequest -Uri $url -OutFile .tmp_mihomo/mihomo.zip
           python scripts/check_mihomo.py --archive .tmp_mihomo/mihomo.zip
           Expand-Archive -Path .tmp_mihomo/mihomo.zip -DestinationPath .tmp_mihomo/extracted -Force
-          python scripts/check_mihomo.py --binary .tmp_mihomo/extracted/mihomo-windows-amd64.exe
+          $binary = Join-Path ".tmp_mihomo/extracted" $exe
+          python scripts/check_mihomo.py --binary $binary
 
-          # GeoIP 仅用于 -t 加载校验；内容哈希固定，上游 latest 变化时 CI 会阻断。
-          # 2026-11-12 上游 latest 更新，同步更新固定 SHA-256。
-          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb" -OutFile .tmp_mihomo_test/Country.mmdb
-          $hash = (Get-FileHash .tmp_mihomo_test/Country.mmdb -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne "bbedba6ef8584c484e35acdee4153ecf4bc9aa5e22b25d3982870ec1e780f681") {
-            throw "Country.mmdb SHA-256 不匹配"
-          }
+          # GeoIP 清单由 security/geoip.yaml 锁定 SHA-256；上游变更时校验失败阻断。
+          $geoUrl = (python -c "import yaml; print(yaml.safe_load(open('security/geoip.yaml', encoding='utf-8'))['url'])").Trim()
+          $geoFile = (python -c "import yaml; print(yaml.safe_load(open('security/geoip.yaml', encoding='utf-8'))['filename'])").Trim()
+          $geoPath = Join-Path ".tmp_mihomo_test" $geoFile
+          Invoke-WebRequest -Uri $geoUrl -OutFile $geoPath
+          python scripts/check_mihomo.py --geoip $geoPath
 
-          & .tmp_mihomo/extracted/mihomo-windows-amd64.exe -t -f dist/windows/config.yaml -d .tmp_mihomo_test
-          if ($LASTEXITCODE -ne 0) { throw "Windows 配置 Mihomo -t 失败" }
-          & .tmp_mihomo/extracted/mihomo-windows-amd64.exe -t -f dist/openclash/config.yaml -d .tmp_mihomo_test
-          if ($LASTEXITCODE -ne 0) { throw "OpenClash 配置 Mihomo -t 失败" }
+          & $binary -t -f dist/windows/config.yaml -d .tmp_mihomo_test
+          & $binary -t -f dist/openclash/config.yaml -d .tmp_mihomo_test

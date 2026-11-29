@@ -84,7 +84,7 @@ class HttpTest(unittest.TestCase):
             204,
         )
 
-    def test_http_status_sends_proxy_authorization(self):
+    def test_http_status_does_not_leak_proxy_authorization_in_origin_headers(self):
         seen = {}
 
         def opener(request, timeout):
@@ -97,8 +97,12 @@ class HttpTest(unittest.TestCase):
             proxy_auth="alice:s3cr3t",
             opener=opener,
         )
-        expected = "Basic " + base64.b64encode(b"alice:s3cr3t").decode("ascii")
-        self.assertEqual(seen["auth"], expected)
+        # Proxy-Authorization 绝不能附着在 Request.headers 中发往 HTTPS 源站。
+        self.assertIsNone(seen["auth"])
+        self.assertEqual(
+            platform_probe._proxy_url_with_auth("http://127.0.0.1:7893", "alice:s3cr3t"),
+            "http://alice:s3cr3t@127.0.0.1:7893",
+        )
 
     def test_public_ip_info_allows_slow_proxy_handshake(self):
         seen = {}

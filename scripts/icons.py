@@ -10,6 +10,8 @@ import base64
 import re
 from pathlib import Path
 
+from yaml_io import PlatformError
+
 ICON_DIR = Path("assets") / "icons"
 ICON_SUFFIX = ".png"
 MAX_ICON_BYTES = 16 * 1024
@@ -18,15 +20,21 @@ DATA_URI_PREFIX = "data:image/png;base64,"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-class IconError(Exception):
+class IconError(PlatformError):
     """图标缺失、命名非法或内容不是 PNG。"""
 
 
 def icon_path(name, root):
-    """返回图标源文件路径；名称非法时立即报错。"""
+    """返回图标源文件路径；名称非法或符号链接越出图标目录时立即报错。"""
     if not isinstance(name, str) or not ICON_NAME_PATTERN.match(name):
         raise IconError("图标名称必须匹配 %s：%r" % (ICON_NAME_PATTERN.pattern, name))
-    return Path(root) / ICON_DIR / (name + ICON_SUFFIX)
+    base = (Path(root) / ICON_DIR).resolve()
+    candidate = (Path(root) / ICON_DIR / (name + ICON_SUFFIX)).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise IconError("图标路径越出图标目录：%r" % (name,)) from exc
+    return candidate
 
 
 def load_icon(name, root):

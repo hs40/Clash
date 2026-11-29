@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "platform.py"
+SCRIPT = ROOT / "scripts" / "clash_platform.py"
 
 
 class CliTest(unittest.TestCase):

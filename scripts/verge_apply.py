@@ -1,18 +1,17 @@
-"""把仓库 MVP 设置应用到 Clash Verge 的全局扩展（Merge/Script）。
+"""Clash Verge 全局迁移：备份、原子写入、重启校验与失败自动回滚。
 
-流程：预检当前订阅 -> 生成全局文件 -> 备份 -> 原子写入 -> 切换目标 profile
--> 重启 Verge -> 校验生成配置 -> 失败自动回滚。
+用法（建议先 --dry-run）：
+    py scripts/verge_apply.py --dry-run
+    py scripts/verge_apply.py --apply --restart
+    py scripts/verge_apply.py --rollback <备份目录> [--restart]
 
-本模块只改 Verge AppData 下的：
-  profiles/Merge.yaml、profiles/Script.js、profiles.yaml、verge.yaml
-以及由 Verge 生成的 clash-verge.yaml（只读校验，不直接写）。
-
-注意：config.yaml 只是 Verge 的应用设置底板；运行时完整配置是
-clash-verge.yaml。校验和备份都以 clash-verge.yaml 为准。
+说明：
+- 本脚本只改用户本机 %APPDATA%\\io.github.clash-verge-rev.clash-verge-rev 下的文件，
+  不把任何节点或凭据写回仓库。
+- 校验对象是 Verge 实际生成的 clash-verge.yaml（Verge 启动后由 Merge/Script 产出）。
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -25,28 +24,42 @@ from pathlib import Path
 
 import yaml
 
-from verge_global import GROUP_ORDER, build_merge, build_script, load_rules
+from regions import REGION_GROUPS
+from verge_global import (
+    GOOGLE_FALLBACK,
+    GROUP_ORDER,
+    OPENAI_FALLBACK,
+    PROVIDER_NAMES as PROVIDERS,
+    URL_TEST,
+    build_merge,
+    build_script,
+    load_rules,
+)
 from verge_preflight import PreflightError, preflight
+from yaml_io import (
+    REPO_ROOT,
+    PlatformError,
+    load_yaml_dict,
+    sha256_file,
+    write_atomic as _write_atomic_io,
+)
+
+write_atomic = _write_atomic_io
 
 APP_DIR_NAME = "io.github.clash-verge-rev.clash-verge-rev"
+DEFAULT_MIHOMO = Path(r"C:\Program Files\Clash Verge\verge-mihomo.exe")
 BACKUP_FILES = (
     "profiles/Merge.yaml",
     "profiles/Script.js",
     "profiles.yaml",
     "verge.yaml",
-    "config.yaml",
-    "clash-verge.yaml",
 )
 REQUIRED_SETTINGS = ("enable_tun_mode", "enable_system_proxy", "verge_mixed_port")
-REGION_GROUPS = ("香港节点", "台湾节点", "日本节点", "韩国节点", "狮城节点", "美国节点", "其他节点")
-AI_GROUPS = ("OpenAI", "Claude", "Cursor")
-PROVIDERS = ("geosite-cn", "geosite-private")
-URL_TEST = "https://www.gstatic.com/generate_204"
-OPENAI_FALLBACK = ("美国节点", "狮城节点", "日本节点", "韩国节点")
+RESTART_IMAGES = ("clash-verge.exe", "verge-mihomo.exe")
 
 
-class ApplyError(Exception):
-    """迁移前置条件、写入或校验失败。"""
+class ApplyError(PlatformError):
+    """迁移或回滚失败。"""
 
 
 def appdata_root():
@@ -56,21 +69,18 @@ def appdata_root():
     return Path(value) / APP_DIR_NAME
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _read_yaml(path):
+    return load_yaml_dict(path, unique_keys=False, error_cls=ApplyError)
+
+
+def _assert_contained(candidate, base, label):
+    resolved_base = Path(base).resolve()
+    resolved_candidate = Path(candidate).resolve()
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise ApplyError("无法读取 %s：%s" % (path, exc)) from exc
-    except yaml.YAMLError as exc:
-        raise ApplyError("YAML 解析失败 %s：%s" % (path, exc)) from exc
+        resolved_candidate.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ApplyError("%s 路径越界：%s" % (label, candidate)) from exc
+    return resolved_candidate
 
 
 def backup(appdir, backup_dir):
@@ -88,81 +98,68 @@ def backup(appdir, backup_dir):
         target = backup_dir / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
-        files[relative] = {"sha256": _sha256(source), "size": source.stat().st_size}
+        files[relative] = {"sha256": sha256_file(source), "size": source.stat().st_size}
     manifest = {
         "created": datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": str(appdir),
         "files": files,
     }
-    (backup_dir / "manifest.yaml").write_text(
+    _write_atomic_io(
+        backup_dir / "manifest.yaml",
         yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-        newline="\n",
     )
     return manifest
 
 
 def restore(appdir, backup_dir):
-    """按备份目录恢复被改动的文件；manifest 不存在时拒绝执行。"""
+    """按备份目录恢复被改动的文件；强制校验白名单、路径边界与 SHA-256。"""
     appdir = Path(appdir)
     backup_dir = Path(backup_dir)
     manifest_path = backup_dir / "manifest.yaml"
     if not manifest_path.is_file():
         raise ApplyError("备份目录缺少 manifest.yaml：%s" % backup_dir)
     manifest = _read_yaml(manifest_path)
-    for relative in manifest.get("files", {}):
-        source = backup_dir / relative
+    entries = manifest.get("files")
+    if not isinstance(entries, dict):
+        raise ApplyError("manifest.yaml 缺少有效的 files 映射")
+    allowed = set(BACKUP_FILES)
+    plan = []
+    for relative, meta in entries.items():
+        if not isinstance(relative, str) or relative not in allowed:
+            raise ApplyError("manifest.yaml 含未允许的恢复路径：%r" % (relative,))
+        source = _assert_contained(backup_dir / relative, backup_dir, "备份源文件")
         if not source.is_file():
             raise ApplyError("备份文件缺失：%s" % source)
-        target = appdir / relative
+        if isinstance(meta, dict) and meta.get("sha256"):
+            actual_sha = sha256_file(source)
+            if actual_sha != meta["sha256"]:
+                raise ApplyError("备份文件 SHA-256 校验失败：%s" % relative)
+        target = _assert_contained(appdir / relative, appdir, "恢复目标文件")
+        plan.append((source, target))
+    for source, target in plan:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
     return manifest
 
 
-def write_atomic(path, text):
-    """同目录临时文件 + os.replace，统一 LF，避免半写文件。"""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-    temp = path.with_name(".%s.tmp" % path.name)
-    with temp.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    for attempt in range(5):
-        try:
-            os.replace(temp, path)
-            return
-        except PermissionError:
-            if attempt == 4:
-                try:
-                    temp.unlink()
-                except OSError:
-                    pass
-                raise
-            time.sleep(0.2)
-
-
 def set_setting(path, key, value):
-    """只替换一个顶层标量，保留 Verge 配置的注释和其他键。"""
+    """只替换一个顶层标量，保留 Verge 配置的注释和其他键（防 re.sub 反斜杠转义）。"""
     path = Path(path)
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     literal = json.dumps(value, ensure_ascii=False)
+    replacement = "%s: %s" % (key, literal)
     pattern = re.compile(r"^%s[ \t]*:.*$" % re.escape(key), re.MULTILINE)
     if pattern.search(text):
-        text = pattern.sub("%s: %s" % (key, literal), text, count=1)
+        text = pattern.sub(lambda _match: replacement, text, count=1)
     else:
         if text and not text.endswith("\n"):
             text += "\n"
-        text += "%s: %s\n" % (key, literal)
+        text += replacement + "\n"
     write_atomic(path, text)
 
 
 def snapshot_settings(appdir):
     data = _read_yaml(Path(appdir) / "verge.yaml")
-    if not isinstance(data, dict):
-        raise ApplyError("verge.yaml 顶层不是映射")
     return {key: data.get(key) for key in REQUIRED_SETTINGS}
 
 
@@ -176,10 +173,7 @@ def _find_item(profiles, uid):
 def prepare_plan(appdir, root, mihomo, workdir, target_uid=None):
     """读取目标 profile、预检节点并生成待写入内容；不修改任何文件。"""
     appdir = Path(appdir)
-    profiles_path = appdir / "profiles.yaml"
-    profiles = _read_yaml(profiles_path)
-    if not isinstance(profiles, dict):
-        raise ApplyError("profiles.yaml 顶层不是映射")
+    profiles = _read_yaml(appdir / "profiles.yaml")
     uid = target_uid or profiles.get("current")
     if not uid:
         raise ApplyError("profiles.yaml 没有 current")
@@ -187,9 +181,10 @@ def prepare_plan(appdir, root, mihomo, workdir, target_uid=None):
     if item is None:
         raise ApplyError("找不到 profile：%s" % uid)
     relative = item.get("file")
-    if not relative:
+    if not relative or not isinstance(relative, str):
         raise ApplyError("profile %s 缺少 file" % uid)
-    profile_path = appdir / "profiles" / relative
+    profiles_dir = appdir / "profiles"
+    profile_path = _assert_contained(profiles_dir / relative, profiles_dir, "profile 文件")
     if not profile_path.is_file():
         raise ApplyError("profile 文件不存在：%s" % profile_path)
     try:
@@ -230,9 +225,9 @@ def _group(groups, name):
 
 
 def verify_config(config, expected_proxies, expected_rules):
-    """校验 Verge 生成的 config.yaml 是否符合 MVP 固定契约。"""
+    """校验 Verge 生成的 clash-verge.yaml 是否符合 MVP 固定契约。"""
     if not isinstance(config, dict):
-        raise ApplyError("config.yaml 顶层不是映射")
+        raise ApplyError("clash-verge.yaml 顶层不是映射")
     if config.get("mixed-port") != 7897:
         raise ApplyError("mixed-port 不是 7897：%r" % config.get("mixed-port"))
     if config.get("mode") != "rule":
@@ -245,8 +240,8 @@ def verify_config(config, expected_proxies, expected_rules):
     if not isinstance(tun, dict) or tun.get("enable") is not True or tun.get("stack") != "gvisor":
         raise ApplyError("tun.enable 不是 true 或 stack 不是 gvisor")
     dns = config.get("dns")
-    if not isinstance(dns, dict) or dns.get("listen") != "0.0.0.0:1053":
-        raise ApplyError("dns.listen 不是 0.0.0.0:1053")
+    if not isinstance(dns, dict) or dns.get("listen") not in ("0.0.0.0:1053", "127.0.0.1:1053"):
+        raise ApplyError("dns.listen 不是 0.0.0.0:1053 或 127.0.0.1:1053")
     proxies = config.get("proxies")
     if not isinstance(proxies, list) or len(proxies) != expected_proxies:
         raise ApplyError("节点数不是 %d：%r" % (
@@ -261,9 +256,7 @@ def verify_config(config, expected_proxies, expected_rules):
     ):
         raise ApplyError("PROXY 组成员或类型不符合契约")
     google = _group(groups, "Google")
-    if google.get("type") != "fallback" or google.get("proxies") != [
-        "美国节点", "狮城节点", "日本节点", "香港节点"
-    ]:
+    if google.get("type") != "fallback" or google.get("proxies") != list(GOOGLE_FALLBACK):
         raise ApplyError("Google 回退顺序不符合契约")
     auto = _group(groups, "自动选择")
     if (
@@ -312,11 +305,14 @@ def verify_config(config, expected_proxies, expected_rules):
 
 
 def _switch_current(profiles_path, uid):
+    if not isinstance(uid, str) or not uid or any(ch in uid for ch in ("\r", "\n", "\x00")):
+        raise ApplyError("非法的 profile UID：%r" % (uid,))
     text = profiles_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     pattern = re.compile(r"^current[ \t]*:.*$", re.MULTILINE)
     if not pattern.search(text):
         raise ApplyError("profiles.yaml 缺少 current")
-    text = pattern.sub("current: %s" % uid, text, count=1)
+    replacement = "current: %s" % uid
+    text = pattern.sub(lambda _match: replacement, text, count=1)
     write_atomic(profiles_path, text)
 
 
@@ -385,7 +381,10 @@ def apply_migration(appdir, plan, backup_dir, reload=None, dry_run=False,
                 )
             print("[6/6] 校验通过", flush=True)
     except Exception as exc:
-        restore(appdir, backup_dir)
+        try:
+            restore(appdir, backup_dir)
+        except Exception as restore_exc:
+            raise ApplyError("%s；自动回滚也失败：%s" % (exc, restore_exc)) from exc
         if reload is not None:
             try:
                 reload()
@@ -405,32 +404,22 @@ def apply_migration(appdir, plan, backup_dir, reload=None, dry_run=False,
     }
 
 
-RESTART_IMAGES = ("clash-verge.exe", "verge-mihomo.exe")
-
-
 def stop_verge(wait=0.5):
-    """按镜像名结束 Verge UI/核心，释放 profiles 文件句柄。
-
-    Verge 运行时会持有 Merge.yaml 等文件的句柄，直接 os.replace 会报
-    Permission denied；写入前必须先停止，并留出句柄释放时间。
-    """
+    """按镜像名结束 Verge UI/核心，释放 profiles 文件句柄。"""
     for image in RESTART_IMAGES:
         subprocess.run(
             ["taskkill", "/IM", image, "/F"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=10,
         )
     if wait:
         time.sleep(wait)
 
 
 def restart_verge(task_name="Clash Verge (Admin)", wait=3.0):
-    """强制结束 Verge UI/核心，再用计划任务以管理员身份启动。
-
-    schtasks /End 只结束计划任务的直接进程，实测不会结束 sidecar 核心，
-    也不会让 Verge 重新生成 clash-verge.yaml；因此这里按镜像名结束两者。
-    """
+    """强制结束 Verge UI/核心，再用计划任务以管理员身份启动。"""
     stop_verge(wait=0)
     time.sleep(wait)
     proc = subprocess.run(
@@ -438,6 +427,7 @@ def restart_verge(task_name="Clash Verge (Admin)", wait=3.0):
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        timeout=15,
     )
     output = proc.stdout.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:
@@ -447,9 +437,9 @@ def restart_verge(task_name="Clash Verge (Admin)", wait=3.0):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="把仓库 MVP 设置应用到 Verge 全局扩展")
     parser.add_argument("--appdir", type=Path, default=None)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--mihomo", type=Path, default=Path(r"C:\Program Files\Clash Verge\verge-mihomo.exe"))
-    parser.add_argument("--workdir", type=Path, default=Path(".tmp_verge_preflight"))
+    parser.add_argument("--root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--mihomo", type=Path, default=DEFAULT_MIHOMO)
+    parser.add_argument("--workdir", type=Path, default=None)
     parser.add_argument("--profile", default=None, help="目标 profile UID；默认当前 profile")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -461,6 +451,8 @@ def main(argv=None):
 
     try:
         if args.rollback:
+            if args.restart:
+                stop_verge()
             restore(appdir, args.rollback)
             if args.restart:
                 restart_verge()
