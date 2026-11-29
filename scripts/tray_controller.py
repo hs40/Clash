@@ -1,20 +1,33 @@
 """F8 桌面 GUI / 托盘常驻程序的纯逻辑控制层（零 Tk/Win32 强依赖，便于全离线单测）。"""
 
+import argparse
 import ctypes
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-import explain as explain_mod
-import platform_openclash
-import platform_overview
-import platform_state
-import platform_windows
-import verge_apply
-import win_ps
-from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
-from yaml_io import REPO_ROOT, PlatformError
+try:
+    import explain as explain_mod
+    import platform_openclash
+    import platform_overview
+    import platform_state
+    import platform_windows
+    import verge_apply
+    import win_ps
+    from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
+    from yaml_io import REPO_ROOT, PlatformError
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import explain as explain_mod
+    import platform_openclash
+    import platform_overview
+    import platform_state
+    import platform_windows
+    import verge_apply
+    import win_ps
+    from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
+    from yaml_io import REPO_ROOT, PlatformError
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "ClashPlatformTray"
@@ -84,13 +97,106 @@ def _create_startup_shortcut(shortcut_path, target_exe, arguments, working_dir, 
     win_ps.run_powershell(script, runner=ps_runner)
 
 
-class _WinRegBackend:
-    """Windows 开机自启适配器：优先 HKCU Run 注册表，被拦截时自动回退至启动文件夹快捷方式。"""
+def build_elevated_autostart_args(enabled, root=REPO_ROOT, shortcut_path=None):
+    """构造无黑框提权子进程修改开机自启的命令行参数列表。"""
+    root = Path(root)
+    args = [
+        str(root / "scripts" / "tray_controller.py"),
+        "--set-autostart",
+        "on" if enabled else "off",
+        "--root",
+        str(root),
+    ]
+    if shortcut_path is not None:
+        args.extend(["--shortcut-path", str(shortcut_path)])
+    return args
 
-    def __init__(self, root=REPO_ROOT, shortcut_path=None, ps_runner=None):
+
+def _run_elevated_autostart(enabled, root=REPO_ROOT, shortcut_path=None, timeout=30.0):
+    """通过 ShellExecuteExW('runas') 以 pythonw.exe 无黑框提权写入/删除开机自启。"""
+    if os.name != "nt":
+        raise PlatformError("仅 Windows 支持提权修改开机自启")
+    from ctypes import wintypes
+
+    SEE_MASK_NOCLOSEPROCESS = 0x00000040
+    WAIT_OBJECT_0 = 0x00000000
+    ERROR_CANCELLED = 1223
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", wintypes.LPVOID),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    pythonw, _app_script = autostart_target(root=root)
+    cli_args = build_elevated_autostart_args(enabled, root=root, shortcut_path=shortcut_path)
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = str(pythonw)
+    sei.lpParameters = subprocess.list2cmdline(cli_args)
+    sei.lpDirectory = str(Path(root))
+    sei.nShow = 0  # SW_HIDE
+
+    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err = ctypes.get_last_error()
+        if err == ERROR_CANCELLED:
+            raise PlatformError("已取消 UAC 授权，未能修改开机自启")
+        raise PlatformError("提权修改开机自启启动失败（WinError %d）" % err)
+
+    hproc = sei.hProcess
+    if not hproc:
+        return
+    try:
+        wait_rc = kernel32.WaitForSingleObject(hproc, int(timeout * 1000))
+        if wait_rc != WAIT_OBJECT_0:
+            raise PlatformError("提权修改开机自启超时（%.1fs）" % timeout)
+        exit_code = wintypes.DWORD(0)
+        if kernel32.GetExitCodeProcess(hproc, ctypes.byref(exit_code)) and exit_code.value != 0:
+            raise PlatformError("提权修改开机自启执行失败（退出码 %d）" % exit_code.value)
+    finally:
+        kernel32.CloseHandle(hproc)
+
+
+class _WinRegBackend:
+    """Windows 开机自启适配器：HKCU Run 优先 -> 启动文件夹快捷方式回退 -> Low 完整性按需 UAC 提权。"""
+
+    def __init__(self, root=REPO_ROOT, shortcut_path=None, ps_runner=None, elevate_fn=None):
         self.root = Path(root)
         self._shortcut_path = Path(shortcut_path) if shortcut_path is not None else None
         self._ps_runner = ps_runner
+        if elevate_fn is False:
+            self._elevate_fn = None
+        elif elevate_fn is not None:
+            self._elevate_fn = elevate_fn
+        else:
+            self._elevate_fn = _run_elevated_autostart if os.name == "nt" else None
 
     def _shortcut(self):
         return self._shortcut_path if self._shortcut_path is not None else startup_shortcut_path()
@@ -145,23 +251,33 @@ class _WinRegBackend:
         except OSError as exc:
             reg_err = exc
         shortcut = self._shortcut()
-        if shortcut is None:
-            raise PlatformError("写入注册表 Run 失败（%s），且无法定位系统启动文件夹" % reg_err) from reg_err
-        try:
-            pythonw, app_script = autostart_target(self.root)
-            _create_startup_shortcut(
-                shortcut,
-                target_exe=pythonw,
-                arguments='"%s"' % app_script,
-                working_dir=self.root,
-                ps_runner=self._ps_runner,
-            )
-            return "startup_shortcut"
-        except Exception as exc:
-            raise PlatformError(
-                "开机自启写入失败：注册表被拒绝（%s），且创建启动文件夹快捷方式失败（%s）"
-                % (reg_err, exc)
-            ) from exc
+        shortcut_err = None
+        if shortcut is not None:
+            try:
+                pythonw, app_script = autostart_target(self.root)
+                _create_startup_shortcut(
+                    shortcut,
+                    target_exe=pythonw,
+                    arguments='"%s"' % app_script,
+                    working_dir=self.root,
+                    ps_runner=self._ps_runner,
+                )
+                return "startup_shortcut"
+            except Exception as exc:
+                shortcut_err = exc
+        else:
+            shortcut_err = "无法定位系统启动文件夹"
+
+        if self._elevate_fn is not None:
+            self._elevate_fn(True, root=self.root, shortcut_path=shortcut)
+            if self.get():
+                return "elevated"
+            raise PlatformError("提权后仍未检测到开机自启项，请检查安全软件拦截策略")
+
+        raise PlatformError(
+            "开机自启写入失败：注册表被拒绝（%s），且创建启动文件夹快捷方式失败（%s）"
+            % (reg_err, shortcut_err)
+        )
 
     def delete(self):
         if os.name != "nt":
@@ -171,8 +287,12 @@ class _WinRegBackend:
         if shortcut is not None:
             try:
                 shortcut.unlink()
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError, OSError):
                 pass
+        if self.get() and self._elevate_fn is not None:
+            self._elevate_fn(False, root=self.root, shortcut_path=shortcut)
+            if self.get():
+                raise PlatformError("关闭开机自启失败：提权后仍无法移除自启项")
 
 
 def tray_status_summary(overview):
@@ -358,3 +478,25 @@ class TrayController:
             return True
         self._reg.delete()
         return False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Clash 托盘辅助命令")
+    parser.add_argument("--set-autostart", choices=("on", "off"), required=True)
+    parser.add_argument("--root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--shortcut-path", type=Path, default=None)
+    args = parser.parse_args(argv)
+    backend = _WinRegBackend(
+        root=args.root,
+        shortcut_path=args.shortcut_path,
+        elevate_fn=False,
+    )
+    if args.set_autostart == "on":
+        backend.set(autostart_command(args.root))
+    else:
+        backend.delete()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

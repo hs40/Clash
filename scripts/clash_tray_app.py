@@ -74,9 +74,10 @@ class ClashTrayApp:
         header.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(header, text="Clash 个人网络部署控制面板", font=("Microsoft YaHei UI", 12, "bold")).pack(side=tk.LEFT)
         self.autostart_var = tk.BooleanVar(value=self.controller.get_autostart())
-        ttk.Checkbutton(
+        self.autostart_check = ttk.Checkbutton(
             header, text="开机自启", variable=self.autostart_var, command=self._toggle_autostart
-        ).pack(side=tk.RIGHT, padx=(8, 0))
+        )
+        self.autostart_check.pack(side=tk.RIGHT, padx=(8, 0))
         ttk.Button(header, text="刷新双端状态", command=self.action_refresh_all).pack(side=tk.RIGHT)
 
         # 双端状态卡片
@@ -334,12 +335,26 @@ class ClashTrayApp:
 
     def _toggle_autostart(self):
         desired = bool(self.autostart_var.get())
-        try:
-            self.controller.set_autostart(desired)
-            self._append_log("开机自启已%s" % ("开启" if desired else "关闭"))
-        except Exception as exc:
+        self.autostart_check.configure(state=tk.DISABLED)
+
+        def worker():
+            try:
+                self.controller.set_autostart(desired)
+                actual = self.controller.get_autostart()
+                self._post(lambda: self._on_autostart_done(desired, actual, None))
+            except Exception as exc:
+                self._post(lambda err=exc: self._on_autostart_done(desired, None, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_autostart_done(self, desired, actual, err):
+        self.autostart_check.configure(state=tk.NORMAL)
+        if err is not None:
             self.autostart_var.set(not desired)
-            messagebox.showerror("开机自启设置失败", str(exc))
+            messagebox.showerror("开机自启设置失败", str(err))
+            return
+        self.autostart_var.set(bool(actual))
+        self._append_log("开机自启已%s" % ("开启" if actual else "关闭"))
 
     def show_window(self):
         self.root.deiconify()

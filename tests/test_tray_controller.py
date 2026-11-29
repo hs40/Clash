@@ -185,6 +185,46 @@ class TrayControllerTest(unittest.TestCase):
                 self.assertFalse(shortcut.exists())
                 self.assertIsNone(backend.get())
 
+    def test_autostart_elevates_when_low_integrity_blocks_both_registry_and_shortcut(self):
+        if os.name != "nt":
+            self.skipTest("仅 Windows 平台验证 Low 完整性按需提权")
+        with tempfile.TemporaryDirectory() as tmp:
+            shortcut = Path(tmp) / "Startup" / "ClashPlatformTray.lnk"
+            state = {"value": None}
+            elevated_calls = []
+
+            def fake_elevate(enabled, root, shortcut_path):
+                elevated_calls.append((enabled, Path(root), shortcut_path))
+                state["value"] = tray_controller.autostart_command(root) if enabled else None
+
+            backend = tray_controller._WinRegBackend(
+                root=ROOT,
+                shortcut_path=shortcut,
+                ps_runner=lambda _script: (_ for _ in ()).throw(PermissionError("low integrity")),
+                elevate_fn=fake_elevate,
+            )
+            with mock.patch.object(backend, "_reg_get", side_effect=lambda: state["value"]), \
+                    mock.patch.object(backend, "_reg_set", side_effect=PermissionError("WinError 5")), \
+                    mock.patch.object(backend, "_reg_delete"):
+                mode = backend.set(tray_controller.autostart_command(ROOT))
+                self.assertEqual(mode, "elevated")
+                self.assertEqual(len(elevated_calls), 1)
+                self.assertTrue(elevated_calls[0][0])
+                self.assertEqual(backend.get(), tray_controller.autostart_command(ROOT))
+
+                backend.delete()
+                self.assertEqual(len(elevated_calls), 2)
+                self.assertFalse(elevated_calls[1][0])
+                self.assertIsNone(backend.get())
+
+    def test_build_elevated_autostart_args(self):
+        root = Path(r"F:\WorkBuddy AI\Clash")
+        shortcut = Path(r"C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\ClashPlatformTray.lnk")
+        args = tray_controller.build_elevated_autostart_args(True, root=root, shortcut_path=shortcut)
+        self.assertEqual(args[1:3], ["--set-autostart", "on"])
+        self.assertIn(str(root), args)
+        self.assertIn(str(shortcut), args)
+
     def test_normalize_menu_item_handles_none_separators_and_items(self):
         self.assertEqual(win_tray.normalize_menu_item(None), (None, None))
         self.assertEqual(win_tray.normalize_menu_item((None, None)), (None, None))
