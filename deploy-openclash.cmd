@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-setlocal
+setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
@@ -8,7 +8,20 @@ set "PYTHONIOENCODING=utf-8"
 set "NODE_SOURCE=%~1"
 if not defined NODE_SOURCE set "NODE_SOURCE=%CLASH_NODE_SOURCE%"
 if not defined NODE_SOURCE (
-    set /p "NODE_SOURCE=请输入节点来源 FIB profile 路径："
+    set "AUTO_NAME="
+    set "AUTO_PATH="
+    for /f "usebackq tokens=1,* delims=|" %%A in (`.venv\Scripts\python.exe -c "import sys; sys.path.insert(0,'scripts'); import platform_openclash; res=platform_openclash.detect_default_node_source(); print(res[1] + '|' + res[0]) if res else None"`) do (
+        set "AUTO_PATH=%%A"
+        set "AUTO_NAME=%%B"
+    )
+    if defined AUTO_PATH (
+        echo 检测到本机 Clash Verge 当前订阅：!AUTO_NAME!
+        echo 路径：!AUTO_PATH!
+        set /p "NODE_SOURCE=直接回车使用此路径，或粘贴其他 FIB profile 路径："
+        if not defined NODE_SOURCE set "NODE_SOURCE=!AUTO_PATH!"
+    ) else (
+        set /p "NODE_SOURCE=请输入节点来源 FIB profile 路径："
+    )
 )
 if not defined NODE_SOURCE (
     echo 未提供节点来源，已取消。

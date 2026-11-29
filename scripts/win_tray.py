@@ -7,7 +7,9 @@ import tempfile
 import threading
 from ctypes import wintypes
 
+WM_NULL = 0x0000
 WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
@@ -102,6 +104,76 @@ if os.name == "nt":
         ]
 
 
+def normalize_menu_item(item):
+    """标准化托盘菜单项：None 或 (None, _) 均视为分隔线，返回 (label, callback)。"""
+    if item is None:
+        return None, None
+    label, cb = item
+    if label is None:
+        return None, None
+    return str(label), cb
+
+
+def _configure_win32_api():
+    """显式声明 64 位 Windows API 的 argtypes/restype，防止句柄截断为 32 位 c_int。"""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    return user32, kernel32, shell32
+
+
 class Win32TrayIcon:
     """后台线程运行隐藏 Win32 消息窗口，提供系统托盘图标与右键菜单。"""
 
@@ -119,13 +191,14 @@ class Win32TrayIcon:
         self._wndproc = None
 
     def _load_icon_handle(self, state):
+        user32, _kernel32, _shell32 = _configure_win32_api()
         rgb = STATUS_COLORS.get(state, STATUS_COLORS["ok"])
         data = build_status_ico(rgb)
         fd, path = tempfile.mkstemp(prefix="clash-tray-", suffix=".ico")
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-            hicon = ctypes.windll.user32.LoadImageW(
+            hicon = user32.LoadImageW(
                 None, path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE
             )
         finally:
@@ -145,6 +218,7 @@ class Win32TrayIcon:
     def update(self, state="ok", tooltip=None):
         if os.name != "nt" or not self._hwnd:
             return
+        user32, _kernel32, shell32 = _configure_win32_api()
         self._state = state
         if tooltip is not None:
             self._tooltip = tooltip[:120]
@@ -159,22 +233,37 @@ class Win32TrayIcon:
         nid.uFlags = NIF_ICON | NIF_TIP
         nid.hIcon = self._hicon or 0
         nid.szTip = self._tooltip
-        ctypes.windll.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
         if old_icon and old_icon != self._hicon:
-            ctypes.windll.user32.DestroyIcon(old_icon)
+            user32.DestroyIcon(old_icon)
 
     def stop(self):
-        if os.name != "nt" or not self._hwnd:
+        if os.name != "nt":
             return
+        hwnd = self._hwnd
+        if not hwnd:
+            return
+        self._hwnd = None
         try:
-            ctypes.windll.user32.PostMessageW(self._hwnd, WM_DESTROY, 0, 0)
+            user32, _kernel32, shell32 = _configure_win32_api()
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            thread = self._thread
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=1.5)
+            # 兜底删除通知栏图标，防止残留幽灵图标。
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
         except Exception:
             pass
 
     def _show_menu(self, hwnd):
-        user32 = ctypes.windll.user32
+        user32, _kernel32, _shell32 = _configure_win32_api()
         menu = user32.CreatePopupMenu()
-        for idx, (label, _cb) in enumerate(self._menu_items, start=1001):
+        for idx, item in enumerate(self._menu_items, start=1001):
+            label, _cb = normalize_menu_item(item)
             if label is None:
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             else:
@@ -183,15 +272,11 @@ class Win32TrayIcon:
         user32.GetCursorPos(ctypes.byref(pt))
         user32.SetForegroundWindow(hwnd)
         user32.TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None)
+        user32.PostMessageW(hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(menu)
 
     def _run_loop(self):
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        shell32 = ctypes.windll.shell32
-
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = LRESULT
+        user32, kernel32, shell32 = _configure_win32_api()
 
         def wnd_proc(hwnd, msg, wparam, lparam):
             if msg == WM_TRAYICON:
@@ -204,9 +289,12 @@ class Win32TrayIcon:
                 cmd_id = wparam & 0xFFFF
                 index = cmd_id - 1001
                 if 0 <= index < len(self._menu_items):
-                    _label, cb = self._menu_items[index]
+                    _label, cb = normalize_menu_item(self._menu_items[index])
                     if cb:
                         cb()
+                return 0
+            if msg == WM_CLOSE:
+                user32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
                 nid = NOTIFYICONDATAW()

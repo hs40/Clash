@@ -7,6 +7,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
+import win_ps
 from yaml_io import PlatformError
 
 DEFAULT_HOST = "192.168.2.10"
@@ -63,6 +64,7 @@ class SshRunner:
                 capture_output=True,
                 timeout=timeout,
                 check=False,
+                **win_ps.hidden_subprocess_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SshError("SSH 执行失败：%s" % exc) from exc

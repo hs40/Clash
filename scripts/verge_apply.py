@@ -24,6 +24,7 @@ from pathlib import Path
 
 import yaml
 
+import win_ps
 from regions import REGION_GROUPS
 from verge_global import (
     GOOGLE_FALLBACK,
@@ -413,6 +414,7 @@ def stop_verge(wait=0.5):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
+            **win_ps.hidden_subprocess_kwargs(),
         )
     if wait:
         time.sleep(wait)
@@ -428,6 +430,7 @@ def restart_verge(task_name="Clash Verge (Admin)", wait=3.0):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=15,
+        **win_ps.hidden_subprocess_kwargs(),
     )
     output = proc.stdout.decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:

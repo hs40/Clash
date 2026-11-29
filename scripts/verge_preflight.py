@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+import win_ps
 from yaml_io import PlatformError, load_yaml_dict
 
 SHORT_ID_RE = re.compile(r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{16})$")
@@ -90,6 +91,7 @@ def run_mihomo(mihomo, config, workdir=None, timeout=20):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
+                **win_ps.hidden_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             raise PreflightError("mihomo -t 超时（%s）" % mihomo) from exc

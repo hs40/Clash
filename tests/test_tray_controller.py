@@ -1,14 +1,20 @@
 """F8 Windows 桌面 GUI / 托盘控制层与内存 ICO 生成单元测试（纯离线，不弹窗）。"""
 
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import platform_ssh  # noqa: E402
 import tray_controller  # noqa: E402
+import win_ps  # noqa: E402
 import win_tray  # noqa: E402
 
 
@@ -95,6 +101,101 @@ class TrayControllerTest(unittest.TestCase):
             {"platforms": {"windows": {"reachable": True, "ok": False, "drift": {"in_sync": False}}}}
         )
         self.assertEqual(state_err, "error")
+
+    def test_build_openclash_terminal_args_handles_spaces_and_separate_k_flag(self):
+        ctrl = tray_controller.TrayController(
+            root=Path(r"F:\WorkBuddy AI\Clash"), reg_backend=FakeRegBackend()
+        )
+        deploy_args = ctrl.build_openclash_terminal_args("deploy")
+        self.assertEqual(
+            deploy_args,
+            ["cmd.exe", "/k", "call", str(Path(r"F:\WorkBuddy AI\Clash") / "deploy-openclash.cmd")],
+        )
+        cmdline = subprocess.list2cmdline(deploy_args)
+        self.assertTrue(cmdline.startswith("cmd.exe /k call "))
+        self.assertIn("deploy-openclash.cmd", cmdline)
+
+        rb_args = ctrl.build_openclash_terminal_args("rollback", backup_dir=r"C:\My Backups\2026")
+        self.assertEqual(
+            rb_args,
+            [
+                "cmd.exe",
+                "/k",
+                "call",
+                str(Path(r"F:\WorkBuddy AI\Clash") / "rollback.cmd"),
+                "openclash",
+                r"C:\My Backups\2026",
+            ],
+        )
+
+    def test_hidden_subprocess_kwargs_used_by_powershell_and_ssh(self):
+        if os.name != "nt":
+            self.skipTest("仅 Windows 平台验证 CREATE_NO_WINDOW")
+        kwargs = win_ps.hidden_subprocess_kwargs()
+        self.assertEqual(kwargs.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+        si = kwargs.get("startupinfo")
+        self.assertIsNotNone(si)
+        self.assertTrue(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+        self.assertEqual(si.wShowWindow, 0)
+
+        fake_completed = SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+        with mock.patch("win_ps.subprocess.run", return_value=fake_completed) as mock_run:
+            self.assertEqual(win_ps.default_powershell("Write-Output ok"), "ok")
+        cmd = mock_run.call_args[0][0]
+        self.assertIn("-WindowStyle", cmd)
+        self.assertIn("Hidden", cmd)
+        self.assertEqual(mock_run.call_args[1].get("creationflags"), subprocess.CREATE_NO_WINDOW)
+
+        fake_ssh_completed = SimpleNamespace(
+            args=["ssh", "root@192.168.2.10", "true"], returncode=0, stdout=b"ok\n", stderr=b""
+        )
+        with mock.patch("platform_ssh.subprocess.run", return_value=fake_ssh_completed) as mock_ssh_run:
+            runner = platform_ssh.SshRunner()
+            res = runner._subprocess_runner(["ssh", "root@192.168.2.10", "true"], None, 5)
+        self.assertEqual(res.stdout, "ok\n")
+        self.assertEqual(mock_ssh_run.call_args[1].get("creationflags"), subprocess.CREATE_NO_WINDOW)
+
+    def test_autostart_falls_back_to_startup_shortcut_when_registry_blocked(self):
+        if os.name != "nt":
+            self.skipTest("仅 Windows 平台验证启动文件夹回退")
+        with tempfile.TemporaryDirectory() as tmp:
+            shortcut = Path(tmp) / "Startup" / "ClashPlatformTray.lnk"
+            ps_calls = []
+
+            def fake_ps(script):
+                ps_calls.append(script)
+                shortcut.parent.mkdir(parents=True, exist_ok=True)
+                shortcut.write_bytes(b"fake-lnk")
+                return ""
+
+            backend = tray_controller._WinRegBackend(
+                root=ROOT, shortcut_path=shortcut, ps_runner=fake_ps
+            )
+            with mock.patch.object(backend, "_reg_get", return_value=None), \
+                    mock.patch.object(backend, "_reg_set", side_effect=PermissionError("access denied")), \
+                    mock.patch.object(backend, "_reg_delete") as reg_del:
+                self.assertIsNone(backend.get())
+                mode = backend.set(tray_controller.autostart_command(ROOT))
+                self.assertEqual(mode, "startup_shortcut")
+                self.assertEqual(len(ps_calls), 1)
+                self.assertIn("CreateShortcut", ps_calls[0])
+                self.assertEqual(backend.get(), str(shortcut))
+                backend.delete()
+                reg_del.assert_called_once()
+                self.assertFalse(shortcut.exists())
+                self.assertIsNone(backend.get())
+
+    def test_normalize_menu_item_handles_none_separators_and_items(self):
+        self.assertEqual(win_tray.normalize_menu_item(None), (None, None))
+        self.assertEqual(win_tray.normalize_menu_item((None, None)), (None, None))
+        cb = lambda: None
+        self.assertEqual(win_tray.normalize_menu_item(("退出", cb)), ("退出", cb))
+
+    def test_tray_stop_is_idempotent_without_window(self):
+        tray = win_tray.Win32TrayIcon("Test", [("退出", lambda: None), None])
+        tray.stop()
+        tray.stop()
+        self.assertIsNone(tray._hwnd)
 
     def test_build_status_ico_produces_valid_ico_bytes(self):
         ico = win_tray.build_status_ico(win_tray.STATUS_COLORS["ok"], size=16)
