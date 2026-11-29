@@ -21,7 +21,11 @@ class ProductionDnsTest(unittest.TestCase):
         cls.dns = cls.windows["dns"]
 
     def test_both_platforms_share_identical_dns(self):
-        self.assertEqual(self.windows["dns"], self.openclash["dns"])
+        self.assertEqual(self.windows["dns"]["listen"], "127.0.0.1:1053")
+        self.assertEqual(self.openclash["dns"]["listen"], "0.0.0.0:1053")
+        win_rest = {k: v for k, v in self.windows["dns"].items() if k != "listen"}
+        oc_rest = {k: v for k, v in self.openclash["dns"].items() if k != "listen"}
+        self.assertEqual(win_rest, oc_rest)
 
     def test_fake_ip_baseline(self):
         self.assertTrue(self.dns["enable"])

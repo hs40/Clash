@@ -1,5 +1,9 @@
-# 构建产物：由源文件可重复生成，不入库
+# 构建与发布产物：由源文件可重复生成，不入库
 dist/
+release/
+provider-check.json
+provider-update.json
+provider-update.md
 
 # Python 虚拟环境与缓存
 .venv/

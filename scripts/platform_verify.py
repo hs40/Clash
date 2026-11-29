@@ -55,16 +55,16 @@ def dns_no_leak(dns_query, fake_server="198.18.0.2",
 def exit_country(ip_info, selected_group):
     """按当前选中节点的地区比对出口国家码；无法映射时明确降级。"""
     country = str((ip_info or {}).get("country") or "").upper()
-    expected = probe.country_for_region(selected_group)
     if not country:
         return {"passed": None, "verified": False, "country": "", "group": selected_group,
                 "detail": "出口 IP 查询未返回国家码"}
-    if expected is None:
+    matched = probe.region_matches_country(selected_group, country)
+    if matched is None:
         detail = ("未取得选中节点，仅确认出口非 CN" if selected_group is None
                   else "节点地区无国家码映射；仅确认出口非 CN")
         return {"passed": country != "CN", "verified": False, "country": country,
                 "group": selected_group, "detail": detail}
-    matched = country in expected
+    expected = probe.country_for_region(selected_group)
     return {
         "passed": matched,
         "verified": True,
@@ -76,12 +76,7 @@ def exit_country(ip_info, selected_group):
 
 
 def exit_country_for_node(ip_info, selected_node):
-    """Q25：用选中叶子节点名识别地区，再与出口国家码比对。
-
-    selected_node 为 Mihomo 控制接口返回的当前选中叶子节点名；为空时按 Q25
-    降级为「出口非 CN」。地区沿用 ENG-01 的 regions.classify_node 关键词表，
-    不另建映射。返回 exit_country 的结果并附上原始节点名。
-    """
+    """Q25：用选中叶子节点名识别地区，再与出口国家码比对。"""
     if not selected_node:
         result = exit_country(ip_info, None)
         result["node"] = selected_node

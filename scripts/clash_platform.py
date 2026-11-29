@@ -1,4 +1,4 @@
-"""个人网络部署平台 CLI：status / plan / deploy / rollback / verify。
+"""个人网络部署平台 CLI：status / plan / deploy / rollback / verify / backups / explain。
 
 默认命令是只读的 plan；deploy 必须显式 --apply，并在写任何文件前确认一次。
 --yes 仅用于负责人已批准的非交互运行或测试。
@@ -11,18 +11,20 @@ import os
 import sys
 from pathlib import Path
 
+import explain as explain_mod
 import platform_diff
 import platform_openclash
+import platform_overview
 import platform_state
 import platform_windows
 import verge_apply
-from platform_ssh import SshError, SshRunner
+from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
+from yaml_io import PLATFORMS, REPO_ROOT, PlatformError
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MIHOMO = Path(r"C:\Program Files\Clash Verge\verge-mihomo.exe")
+ROOT = REPO_ROOT
+DEFAULT_MIHOMO = verge_apply.DEFAULT_MIHOMO
 EXIT_OK = 0
 EXIT_FAIL = 1
-EXIT_USAGE = 2
 EXIT_UNCONFIRMED = 4
 
 
@@ -32,10 +34,12 @@ def _parser():
     )
     parser.add_argument(
         "command", nargs="?", default="plan",
-        choices=("status", "plan", "deploy", "rollback", "verify"),
+        choices=("status", "plan", "deploy", "rollback", "verify", "backups", "explain"),
         help="默认 plan（只读）",
     )
-    parser.add_argument("--platform", choices=("windows", "openclash"), required=True)
+    parser.add_argument("target", nargs="?", default=None,
+                        help="explain 子命令的目标域名或 IP")
+    parser.add_argument("--platform", choices=PLATFORMS + ("all",), default=None)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--state", type=Path, default=None,
                         help="状态目录；默认 LOCALAPPDATA 下的 ClashPlatform")
@@ -47,6 +51,12 @@ def _parser():
     parser.add_argument("--node-source", type=Path, default=None,
                         help="OpenClash 节点来源 FIB profile；也可用 CLASH_NODE_SOURCE")
     parser.add_argument("--backup-dir", type=Path, default=None)
+    parser.add_argument("--latest", action="store_true",
+                        help="rollback 时自动选择最近一次备份")
+    parser.add_argument("--limit", type=int, default=5,
+                        help="backups 最多显示的条数（默认 5）")
+    parser.add_argument("--live", action="store_true",
+                        help="explain 时联动本机 Mihomo 控制接口解析当前活跃叶子节点")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -54,19 +64,27 @@ def _parser():
     return parser
 
 
+def _require_platform(args, parser, allow_all=False):
+    if not args.platform:
+        parser.error("%s 需要指定 --platform" % args.command)
+    if args.platform == "all" and not allow_all:
+        parser.error("%s 不支持 --platform all，请显式指定 windows 或 openclash" % args.command)
+    return args.platform
+
+
 def _appdir(args):
     return args.appdir or verge_apply.appdata_root()
 
 
 def _workdir(args):
-    return args.workdir or (args.root / ".tmp_platform_preflight")
+    return args.workdir
 
 
 def _ssh(args):
     return SshRunner(
-        host=os.environ.get("CLASH_SSH_HOST", "192.168.2.10"),
-        user=os.environ.get("CLASH_SSH_USER", "root"),
-        port=int(os.environ.get("CLASH_SSH_PORT", "22")),
+        host=os.environ.get("CLASH_SSH_HOST", DEFAULT_HOST),
+        user=os.environ.get("CLASH_SSH_USER", DEFAULT_USER),
+        port=int(os.environ.get("CLASH_SSH_PORT", str(DEFAULT_PORT))),
         known_hosts=os.environ.get("CLASH_SSH_KNOWN_HOSTS") or None,
     )
 
@@ -179,83 +197,80 @@ def _make_plan(args, parser):
     )
 
 
-def _summary_line(platform, plan):
-    summary = plan.get("summary") or {}
-    proxies = summary.get("proxies") or {}
-    rules = summary.get("rules") or {}
-    return "%s：节点 %s→%s，规则 %s→%s，变更 %s" % (
-        platform, proxies.get("before"), proxies.get("after"),
-        rules.get("before"), rules.get("after"),
-        "是" if summary.get("has_changes") else "否",
-    )
-
-
-def _write_report(path, data):
-    platform_state.write_json(path, data)
-
-
-def cmd_status(args):
-    if args.platform == "windows":
+def cmd_status(args, parser):
+    platform = _require_platform(args, parser, allow_all=True)
+    if platform == "all":
+        overview = platform_overview.collect_overview(
+            root=args.root,
+            appdir=_appdir(args),
+            ssh=_ssh(args),
+            include_openclash=True,
+        )
+        if args.json:
+            print(json.dumps(overview, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(platform_overview.render_overview(overview), flush=True)
+        return EXIT_OK
+    if platform == "windows":
         result = platform_windows.status_windows(_appdir(args))
     else:
         result = platform_openclash.status_openclash(_ssh(args))
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-    else:
-        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return EXIT_OK
 
 
 def cmd_plan(args, parser):
-    if args.platform == "openclash":
+    platform = _require_platform(args, parser, allow_all=False)
+    if platform == "openclash":
         _node_source(args, parser)
     plan = _make_plan(args, parser)
     if args.json:
-        print(json.dumps(_public_plan(args.platform, plan), ensure_ascii=False, indent=2),
+        print(json.dumps(_public_plan(platform, plan), ensure_ascii=False, indent=2),
               flush=True)
     else:
-        _print_plan(args.platform, plan, args.diff)
+        _print_plan(platform, plan, args.diff)
     return EXIT_OK
 
 
 def cmd_deploy(args, parser):
+    platform = _require_platform(args, parser, allow_all=False)
     if not args.apply:
         print("部署必须显式 --apply；当前未做任何修改", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
     if not args.yes and not _stdin_is_console():
         print("未检测到交互终端；非交互部署必须显式 --yes", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
-    if args.platform == "openclash":
+    if platform == "openclash":
         _node_source(args, parser)
 
     plan = _make_plan(args, parser)
     summary = plan.get("summary") or {}
     if not summary.get("has_changes"):
-        print(platform_diff.render_summary(summary, args.platform), flush=True)
+        print(platform_diff.render_summary(summary, platform), flush=True)
         print("没有需要变更的配置，已结束。", flush=True)
         return EXIT_OK
-    if args.platform == "windows":
+    if platform == "windows":
         error = _windows_admin_error()
         if error:
             print(error, file=sys.stderr, flush=True)
             return EXIT_FAIL
-    _print_plan(args.platform, plan)
+    _print_plan(platform, plan)
     if not _confirm(args, "部署"):
         print("已取消，未做任何修改", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
 
-    run = platform_state.create_run(args.platform, state=args.state)
+    run = platform_state.create_run(platform, state=args.state)
     platform_state.write_text(run["diff"], plan.get("diff") or "配置内容无变化\n")
     report = {
         "command": "deploy",
-        "platform": args.platform,
+        "platform": platform,
         "started": run["run"].name,
-        "plan": _public_plan(args.platform, plan),
+        "plan": _public_plan(platform, plan),
         "backup": str(run["backup"]),
         "rolled_back": False,
     }
     try:
-        if args.platform == "windows":
+        if platform == "windows":
             applied = platform_windows.apply_windows(
                 _appdir(args), plan, run["backup"], reload=verge_apply.restart_verge
             )
@@ -290,8 +305,8 @@ def cmd_deploy(args, parser):
         if getattr(exc, "restored", None) is not None:
             report["rolled_back"] = bool(exc.restored)
         print("部署失败：%s" % exc, file=sys.stderr, flush=True)
-    _write_report(run["report"], report)
-    platform_state.prune_runs(args.platform, state=args.state)
+    platform_state.write_json(run["report"], report)
+    platform_state.prune_runs(platform, state=args.state)
     print("报告：%s" % run["report"], flush=True)
     if report.get("ok"):
         print("部署完成", flush=True)
@@ -299,12 +314,34 @@ def cmd_deploy(args, parser):
     return EXIT_FAIL
 
 
+def cmd_backups(args, parser):
+    platform = _require_platform(args, parser, allow_all=False)
+    items = platform_state.list_backups(platform, state=args.state, limit=max(1, args.limit))
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False, indent=2), flush=True)
+        return EXIT_OK
+    if not items:
+        print("未找到 %s 平台的可回滚备份" % platform, flush=True)
+        return EXIT_OK
+    for idx, item in enumerate(items, 1):
+        tag = " [最新]" if item.get("latest") else ""
+        print("%d. %s%s | %s | %s" % (idx, item["created"], tag, item["summary"], item["path"]), flush=True)
+    return EXIT_OK
+
+
 def cmd_rollback(args, parser):
-    if not args.backup_dir:
-        parser.error("rollback 需要 --backup-dir")
-    if not Path(args.backup_dir).is_dir():
-        parser.error("备份目录不存在：%s" % args.backup_dir)
-    if args.platform == "windows":
+    platform = _require_platform(args, parser, allow_all=False)
+    if args.latest and args.backup_dir:
+        parser.error("rollback 不能同时指定 --latest 与 --backup-dir")
+    if args.latest:
+        backup_dir = platform_state.latest_backup(platform, state=args.state)
+    elif args.backup_dir:
+        backup_dir = Path(args.backup_dir)
+    else:
+        parser.error("rollback 需要 --backup-dir 或 --latest")
+    if not backup_dir.is_dir():
+        parser.error("备份目录不存在：%s" % backup_dir)
+    if platform == "windows":
         error = _windows_admin_error()
         if error:
             print(error, file=sys.stderr, flush=True)
@@ -312,42 +349,84 @@ def cmd_rollback(args, parser):
     if not args.yes and not _stdin_is_console():
         print("未检测到交互终端；非交互回滚必须显式 --yes", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
-    print("将回滚到备份：%s" % args.backup_dir, flush=True)
+    print("将回滚到备份：%s" % backup_dir, flush=True)
     if not _confirm(args, "回滚"):
         print("已取消，未做任何修改", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
-    if args.platform == "windows":
+    if platform == "windows":
         result = platform_windows.rollback_windows(
-            _appdir(args), args.backup_dir, reload=verge_apply.restart_verge
+            _appdir(args), backup_dir, reload=verge_apply.restart_verge
         )
     else:
-        result = platform_openclash.rollback_openclash(_ssh(args), args.backup_dir)
+        result = platform_openclash.rollback_openclash(_ssh(args), backup_dir)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return EXIT_OK
 
 
-def cmd_verify(args):
-    if args.platform == "windows":
+def _verify_windows_once(args):
+    runtime = platform_windows.read_runtime_config(_appdir(args))
+    expected_proxies = len(runtime.get("proxies") or [])
+    expected_rules = len(runtime.get("rules") or [])
+    run = platform_state.latest_run("windows", state=args.state)
+    if run and (run / "report.json").is_file():
+        previous = platform_state.read_json(run / "report.json")
+        applied = previous.get("applied") or {}
+        expected_proxies = applied.get("proxies", expected_proxies)
+        expected_rules = applied.get("rules", expected_rules)
+    return platform_windows.verify_windows(
+        _appdir(args), expected_proxies, expected_rules
+    )
+
+
+def cmd_verify(args, parser):
+    platform = _require_platform(args, parser, allow_all=True)
+    if platform == "all":
+        results = {}
         try:
-            runtime = platform_windows._read_yaml(_appdir(args) / "clash-verge.yaml")
+            results["windows"] = _verify_windows_once(args)
+        except Exception as exc:
+            results["windows"] = {"passed": False, "error": str(exc)}
+        try:
+            results["openclash"] = platform_openclash.verify_openclash(_ssh(args))
+        except Exception as exc:
+            results["openclash"] = {"passed": False, "reachable": False, "error": str(exc)}
+        overall = all(bool(item.get("passed")) for item in results.values())
+        payload = {"passed": overall, "platforms": results}
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        return EXIT_OK if overall else EXIT_FAIL
+
+    if platform == "windows":
+        try:
+            result = _verify_windows_once(args)
         except Exception as exc:
             print("读取当前配置失败：%s" % exc, file=sys.stderr, flush=True)
             return EXIT_FAIL
-        expected_proxies = len(runtime.get("proxies") or [])
-        expected_rules = len(runtime.get("rules") or [])
-        run = platform_state.latest_run("windows", state=args.state)
-        if run and (run / "report.json").is_file():
-            previous = platform_state.read_json(run / "report.json")
-            applied = previous.get("applied") or {}
-            expected_proxies = applied.get("proxies", expected_proxies)
-            expected_rules = applied.get("rules", expected_rules)
-        result = platform_windows.verify_windows(
-            _appdir(args), expected_proxies, expected_rules
-        )
     else:
         result = platform_openclash.verify_openclash(_ssh(args))
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return EXIT_OK if result.get("passed") else EXIT_FAIL
+
+
+def cmd_explain(args, parser):
+    if not args.target:
+        parser.error("explain 需要提供目标域名或 IP，例如：explain chatgpt.com")
+    runtime_cfg = None
+    if args.live:
+        try:
+            runtime_cfg = platform_windows.read_runtime_config(_appdir(args))
+        except Exception:
+            runtime_cfg = {}
+    result = explain_mod.explain_target(
+        args.target,
+        root=args.root,
+        live=args.live,
+        mihomo_config=runtime_cfg,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(explain_mod.render_explain(result), flush=True)
+    return EXIT_OK
 
 
 def main(argv=None):
@@ -355,17 +434,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "status":
-            return cmd_status(args)
+            return cmd_status(args, parser)
         if args.command == "plan":
             return cmd_plan(args, parser)
         if args.command == "deploy":
             return cmd_deploy(args, parser)
         if args.command == "rollback":
             return cmd_rollback(args, parser)
-        return cmd_verify(args)
-    except (platform_windows.WindowsError, platform_openclash.OpenClashError,
-            platform_state.StateError, verge_apply.ApplyError, SshError,
-            OSError, ValueError) as exc:
+        if args.command == "backups":
+            return cmd_backups(args, parser)
+        if args.command == "explain":
+            return cmd_explain(args, parser)
+        return cmd_verify(args, parser)
+    except (PlatformError, OSError, ValueError) as exc:
         print("失败：%s" % exc, file=sys.stderr, flush=True)
         return EXIT_FAIL
 

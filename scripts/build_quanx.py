@@ -11,11 +11,15 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from types import MappingProxyType
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import regions  # noqa: E402
+try:
+    import regions
+    from yaml_io import REPO_ROOT
+except ImportError:  # 直接 python scripts/build_quanx.py 运行时的兼容回退
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import regions
+    from yaml_io import REPO_ROOT
 
 TEMPLATE = "configs/quantumultx/platform.conf"
 ARTIFACT = "quantumultx/QuanX.conf"
@@ -45,44 +49,41 @@ POLICY_GROUPS = (
     "兜底分流",
 )
 BUILTIN_POLICIES = frozenset(("direct", "proxy", "reject"))
-FORBIDDEN = ("pass" + "phrase =", "p12 =", "?clash=", "MIILuQ")
+
+# 大小写与空白不敏感的禁止入库凭据正则（覆盖 passphrase=、p12=、订阅查询串、PKCS12 ASN.1 头）。
+FORBIDDEN_PATTERNS = (
+    ("passphrase", re.compile(r"(?i)\bpassphrase\s*=")),
+    ("p12", re.compile(r"(?i)\bp12\s*=")),
+    ("clash-sub", re.compile(r"(?i)[?&]clash=")),
+    ("pkcs12", re.compile(r"MIILuQ")),
+)
 
 CHECK_INTERVAL = 1200
 TOLERANCE = 50
 
-# [policy] 12 组图标（负责人 m18888「按原代码添加图标」+ m18923 选「归位+补齐」）。
-# 9 个原有组逐行照抄现用 QuanX.conf；韩国节点归位 Orz-3 KR.png（原配置把它错挂在
-# 「其他节点」上）；其他节点改 Qure World_Map.png；新增「节点选择」用 Qure Proxy.png。
-# 远程 URL 沿用 Q15「QuanX 原生上游不锁 SHA-256」约定，不新增 assets/ 依赖；
-# 图标只影响展示，不参与分流。
 _QURE = "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/"
 _ORZ = "https://raw.githubusercontent.com/Orz-3/mini/master/Color/"
-POLICY_ICONS = {
-    "节点选择": _QURE + "Proxy.png",
-    "自动选择": _QURE + "Auto.png",
-    "香港节点": _ORZ + "HK.png",
-    "台湾节点": _ORZ + "TW.png",
-    "日本节点": _ORZ + "JP.png",
-    "韩国节点": _ORZ + "KR.png",
-    "狮城节点": _ORZ + "SG.png",
-    "美国节点": _ORZ + "US.png",
-    "其他节点": _QURE + "World_Map.png",
-    "全球加速": _ORZ + "Global.png",
-    "苹果服务": _QURE + "Apple.png",
-    "兜底分流": _ORZ + "Final.png",
-}
+POLICY_ICONS = MappingProxyType(
+    {
+        "节点选择": _QURE + "Proxy.png",
+        "自动选择": _QURE + "Auto.png",
+        "香港节点": _ORZ + "HK.png",
+        "台湾节点": _ORZ + "TW.png",
+        "日本节点": _ORZ + "JP.png",
+        "韩国节点": _ORZ + "KR.png",
+        "狮城节点": _ORZ + "SG.png",
+        "美国节点": _ORZ + "US.png",
+        "其他节点": _QURE + "World_Map.png",
+        "全球加速": _ORZ + "Global.png",
+        "苹果服务": _QURE + "Apple.png",
+        "兜底分流": _ORZ + "Final.png",
+    }
+)
 
 
 def _token(keyword):
-    """把单个关键词转成可拼进 server-tag-regex 的子表达式。
-
-    与 regions._matches 保持一致：中文子串匹配，ASCII 关键词整词匹配。
-    re.escape 会把空格转成反斜杠加空格，须还原，否则 ICU 端语义漂移。
-    """
-    escaped = re.escape(keyword).replace(chr(92) + " ", " ")
-    if keyword.isascii():
-        return r"(?<![A-Za-z])%s(?![A-Za-z])" % escaped
-    return escaped
+    """复用 regions 的整词匹配定义，并还原 re.escape 对空格的转义以兼容 ICU 端。"""
+    return regions.keyword_regex_token(keyword).replace(r"\ ", " ")
 
 
 def _alternation(keywords):
@@ -90,10 +91,7 @@ def _alternation(keywords):
 
 
 def region_server_tag_regex(group):
-    """按 REGION_GROUPS 先命中优先生成 QuantumultX server-tag-regex。
-
-    每个节点名恰好命中一个地区组，与 regions.classify_node() 独立实现交叉验证。
-    """
+    """按 REGION_GROUPS 先命中优先生成 QuantumultX server-tag-regex。"""
     if group == "自动选择":
         return ".*"
     if group not in regions.REGION_GROUPS:
@@ -111,8 +109,6 @@ def region_server_tag_regex(group):
     for candidate in regions.REGION_GROUPS:
         if candidate == group:
             break
-        if candidate == regions.OTHER_GROUP:
-            continue
         earlier.extend(regions.REGION_KEYWORDS[candidate])
     if earlier:
         return r"(?i)^(?=.*(%s))(?!.*(%s)).*$" % (own, _alternation(earlier))
@@ -136,25 +132,20 @@ def _auto_policy_lines():
     return lines
 
 
-def _headers(text):
-    return tuple(
-        stripped
-        for stripped in (line.strip() for line in text.splitlines())
-        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2
-    )
-
-
-def _section_map(text):
+def _parse_sections(text):
+    """单趟解析所有段落顺序及内容。"""
+    headers = []
     sections = {}
     current = None
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            headers.append(stripped)
             current = stripped
             sections.setdefault(current, [])
         elif current is not None:
             sections[current].append(line)
-    return sections
+    return tuple(headers), sections
 
 
 def _effective(lines):
@@ -168,68 +159,64 @@ def _effective(lines):
 
 
 def validate_quantx(text):
-    """S3 结构校验：通过返回 None，任何违例抛 ValueError。
-
-    覆盖：12 段齐全且有序、12 策略组、static 成员与 force-policy 引用存在、
-    server-tag-regex 语法、final 末位、无凭据、订阅段无 URL、占位行已替换。
-    """
+    """S3 结构校验：通过返回 None，任何违例抛 ValueError。"""
     if not isinstance(text, str) or not text:
         raise ValueError("配置文本为空")
-    for forbidden in FORBIDDEN:
-        if forbidden in text:
-            raise ValueError("配置含禁止入库的内容: %s" % forbidden)
+    for label, pattern in FORBIDDEN_PATTERNS:
+        if pattern.search(text):
+            raise ValueError("配置含禁止入库的内容: %s" % label)
     if PLACEHOLDER in text:
         raise ValueError("地区策略占位行未替换")
-    if _headers(text) != SECTIONS:
+
+    headers, sections = _parse_sections(text)
+    if headers != SECTIONS:
         raise ValueError("12 个段落缺失或顺序不符")
 
-    sections = _section_map(text)
     policy = _effective(sections["[policy]"])
-    names = []
-    for line in policy:
-        match = re.match(r"^(static|url-latency-benchmark)=([^,]+),", line)
-        if match:
-            names.append(match.group(2))
     expected = set(POLICY_GROUPS)
-    if len(names) != len(POLICY_GROUPS) or set(names) != expected:
-        raise ValueError("策略组集合与 Q20 基线不符")
-
-    # 每个策略组必须带且仅带一个约定的 img-url（图标只影响展示，不参与分流）。
+    allowed = expected | BUILTIN_POLICIES
+    names = []
+    static_members = []
     for line in policy:
         match = re.match(r"^(static|url-latency-benchmark)=([^,]+),", line)
-        if not match:
-            continue
-        group = match.group(2)
-        icons = re.findall(r"(?:^|,)\s*img-url=([^,\s]+)", line)
-        if len(icons) != 1 or icons[0] != POLICY_ICONS[group]:
-            raise ValueError("策略组 %s 的图标缺失或与基线不符" % group)
-
-    allowed = expected | BUILTIN_POLICIES
-    for line in policy:
-        if line.startswith("static="):
-            members = [
-                part.strip() for part in line[len("static="):].split(",")
-                if not part.strip().startswith("img-url=")
-            ][1:]
-            for member in members:
-                if member not in allowed:
-                    raise ValueError("static 成员引用了不存在的策略: %s" % member)
-        match = re.search(r"server-tag-regex=([^,]*)", line)
         if match:
+            kind, group = match.group(1), match.group(2)
+            names.append(group)
+            if group in POLICY_ICONS:
+                icons = re.findall(r"(?:^|,)\s*img-url=([^,\s]+)", line)
+                if len(icons) != 1 or icons[0] != POLICY_ICONS[group]:
+                    raise ValueError("策略组 %s 的图标缺失或与基线不符" % group)
+            if kind == "static":
+                members = [
+                    part.strip() for part in line[len("static="):].split(",")
+                    if not part.strip().startswith("img-url=")
+                ][1:]
+                static_members.extend(members)
+        regex_match = re.search(r"server-tag-regex=([^,]*)", line)
+        if regex_match:
             try:
-                re.compile(match.group(1).strip())
+                re.compile(regex_match.group(1).strip())
             except re.error as exc:
                 raise ValueError("server-tag-regex 语法错误") from exc
 
-    for body in sections.values():
-        for line in _effective(body):
-            match = re.search(r"force-policy=([^,\s]+)", line)
-            if match and match.group(1) not in allowed:
-                raise ValueError("force-policy 目标不存在: %s" % match.group(1))
+    if len(names) != len(POLICY_GROUPS) or set(names) != expected:
+        raise ValueError("策略组集合与 Q20 基线不符")
+    for member in static_members:
+        if member not in allowed:
+            raise ValueError("static 成员引用了不存在的策略: %s" % member)
+
+    for line in _effective(sections["[filter_remote]"]):
+        match = re.search(r"force-policy=([^,\s]+)", line)
+        if match and match.group(1) not in allowed:
+            raise ValueError("force-policy 目标不存在: %s" % match.group(1))
 
     for line in sections["[server_remote]"]:
-        if "http://" in line or "https://" in line:
+        lower = line.lower()
+        if "http://" in lower or "https://" in lower:
             raise ValueError("server_remote 段不得含订阅 URL")
+
+    if _effective(sections["[server_local]"]):
+        raise ValueError("server_local 段不得含内联节点凭据")
 
     local = _effective(sections["[filter_local]"])
     finals = [line for line in local if line.startswith("final,")]
@@ -285,8 +272,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # Windows 默认控制台为 GBK；CI 已设 PYTHONUTF8=1。统一为 UTF-8，
-    # 保证本机被工具以 UTF-8 捕获 stdout/stderr 时不会解码失败。
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
             _stream.reconfigure(encoding="utf-8")

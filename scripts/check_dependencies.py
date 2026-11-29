@@ -4,16 +4,23 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from yaml_io import REPO_ROOT
+
+ROOT = REPO_ROOT
 
 REQUIREMENT_RE = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+!-]*)$"
 )
 HASH_RE = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+PEP503_RE = re.compile(r"[-_.]+")
 
 
 class RequirementError(ValueError):
     """requirements.txt 不满足锁定策略。"""
+
+
+def _normalize_name(name):
+    return PEP503_RE.sub("-", name).lower()
 
 
 def _logical_lines(text):
@@ -57,9 +64,10 @@ def validate_requirements(path):
                 "%s：依赖必须使用精确版本（name==version）：%r" % (where, tokens[0])
             )
         name = match.group(1)
-        if name.lower() in seen:
+        normalized = _normalize_name(name)
+        if normalized in seen:
             raise RequirementError("%s：依赖重复：%s" % (where, name))
-        seen.add(name.lower())
+        seen.add(normalized)
 
         hashes = tokens[1:]
         if not hashes:
@@ -73,6 +81,8 @@ def validate_requirements(path):
                     % (where, token)
                 )
         packages.append("%s==%s" % (name, match.group(2)))
+    if not packages:
+        raise RequirementError("%s：依赖文件为空" % path)
     return packages
 
 

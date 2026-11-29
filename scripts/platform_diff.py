@@ -6,6 +6,7 @@
 import difflib
 import hashlib
 import json
+import urllib.parse
 
 import yaml
 
@@ -14,8 +15,41 @@ def sha256_text(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-SECRET_KEYS = ("password", "uuid", "private-key", "pre-shared-key", "auth", "token",
-               "secret", "short-id")
+SECRET_KEYS = frozenset(
+    (
+        "password",
+        "uuid",
+        "private-key",
+        "public-key",
+        "pre-shared-key",
+        "preshared-key",
+        "psk",
+        "auth",
+        "authentication",
+        "authorization",
+        "cookie",
+        "token",
+        "secret",
+        "short-id",
+    )
+)
+
+
+def _is_secret_key(key):
+    return isinstance(key, str) and key.lower() in SECRET_KEYS
+
+
+def _redact_url(value):
+    """脱敏 URL 中的 userinfo 与查询参数（防止订阅 token 落盘）。"""
+    if not isinstance(value, str) or "://" not in value:
+        return value
+    parsed = urllib.parse.urlsplit(value)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    netloc = host + (":%d" % parsed.port if parsed.port else "")
+    query = "[REDACTED]" if parsed.query else ""
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
 
 
 def redact_config(config):
@@ -38,11 +72,20 @@ def redact_config(config):
                 if not isinstance(provider, dict):
                     providers[name] = provider
                     continue
-                clean = {k: v for k, v in provider.items() if k != "payload"}
+                clean = {}
+                for k, v in provider.items():
+                    if k == "payload":
+                        continue
+                    if k == "url":
+                        clean[k] = _redact_url(v)
+                    elif _is_secret_key(k):
+                        clean[k] = "[REDACTED]"
+                    else:
+                        clean[k] = _redact_value(v)
                 clean["payload_count"] = len(provider.get("payload") or [])
                 providers[name] = clean
             result[key] = providers
-        elif key in SECRET_KEYS:
+        elif _is_secret_key(key):
             result[key] = "[REDACTED]"
         else:
             result[key] = _redact_value(value)
@@ -51,19 +94,17 @@ def redact_config(config):
 
 def _redact_value(value):
     if isinstance(value, dict):
-        return {k: ("[REDACTED]" if k in SECRET_KEYS else _redact_value(v))
-                for k, v in value.items()}
+        return {
+            k: ("[REDACTED]" if _is_secret_key(k) else _redact_value(v))
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_redact_value(item) for item in value]
     return value
 
 
 def align_owned(before, after):
-    """只保留 after 拥有的键，避免把 Verge 运行时注入键当成部署删除项。
-
-    列表整体保留（节点定义、规则、组成员都不做字段级裁剪）；嵌套字典
-    递归裁剪，用于 tun、dns、rule-providers 这类平台只拥有部分子键的对象。
-    """
+    """只保留 after 拥有的键，避免把 Verge 运行时注入键当成部署删除项。"""
     if not isinstance(before, dict) or not isinstance(after, dict):
         return before
     result = {}

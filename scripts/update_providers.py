@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -11,15 +12,19 @@ import yaml
 
 from providers import (
     COMMIT_RE,
+    LOCK_RELATIVE,
     ProviderError,
+    _snapshot_path,
     load_provider_lock,
     parse_provider_payload,
 )
+from yaml_io import REPO_ROOT, PlatformError, write_atomic
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = REPO_ROOT
 RAW_URL = "https://raw.githubusercontent.com/{owner}/{repository}/{ref}/{path}"
 COMMIT_API = "https://api.github.com/repos/{owner}/{repository}/commits/{ref}"
 BRANCH_PREFIX = "provider/update-"
+MAX_FETCH_BYTES = 16 * 1024 * 1024
 LOCK_HEADER = """# ENG-06 Provider 锁（构建期校验，不参与运行时下载）
 #
 # 来源白名单硬编码在 scripts/providers.py；本文件只记录已批准来源的固定版本。
@@ -27,44 +32,43 @@ LOCK_HEADER = """# ENG-06 Provider 锁（构建期校验，不参与运行时下
 """
 
 
-class UpdateError(Exception):
+class UpdateError(PlatformError):
     """Provider 检查失败。"""
 
 
-def fetch_url(url, timeout=30):
+def fetch_url(url, timeout=30, max_bytes=MAX_FETCH_BYTES):
+    parsed = urllib.parse.urlparse(str(url))
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise UpdateError("只允许通过 https:// 拉取上游：%r" % (url,))
     request = urllib.request.Request(url, headers={"User-Agent": "hs40-clash-provider-check"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+        data = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise UpdateError("上游响应超过最大限制 %d 字节：%s" % (max_bytes, url))
+    return data
 
 
-def upstream_url(source, entry):
+def upstream_url(source, entry, ref=None):
     return RAW_URL.format(
-        owner=source["owner"],
-        repository=source["repository"],
-        ref=source["ref"],
-        path=entry["upstream_path"],
+        owner=urllib.parse.quote(str(source["owner"]), safe=""),
+        repository=urllib.parse.quote(str(source["repository"]), safe=""),
+        ref=urllib.parse.quote(str(ref or source["ref"]), safe=""),
+        path=urllib.parse.quote(str(entry["upstream_path"]), safe="/"),
     )
 
 
 def commit_url(source, ref):
     return COMMIT_API.format(
-        owner=source["owner"], repository=source["repository"], ref=ref
+        owner=urllib.parse.quote(str(source["owner"]), safe=""),
+        repository=urllib.parse.quote(str(source["repository"]), safe=""),
+        ref=urllib.parse.quote(str(ref), safe=""),
     )
 
 
-def resolve_commit(lock, results, fetch=None):
-    """把发生变化来源的跟踪 ref 解析为 40 位 commit；多来源同时变化需人工处理。"""
+def resolve_source_commit(source, fetch=None):
+    """解析单个来源的跟踪 ref 为 40 位小写 commit SHA。"""
     if fetch is None:
         fetch = fetch_url
-    names = sorted({item["provider"] for item in results if item["changed"]})
-    if not names:
-        raise UpdateError("没有需要更新的 Provider")
-    sources = sorted({lock["providers"][name]["source"] for name in names})
-    if len(sources) > 1:
-        raise UpdateError(
-            "多个来源同时变化（%s），请分别提供 --commit 人工处理" % "、".join(sources)
-        )
-    source = lock["sources"][sources[0]]
     url = commit_url(source, source["ref"])
     try:
         payload = fetch(url)
@@ -80,16 +84,31 @@ def resolve_commit(lock, results, fetch=None):
     return sha
 
 
-def check_upstream(lock, fetch=None):
-    """按锁中的固定来源和跟踪 ref 拉取上游内容并比较哈希。"""
+def resolve_commit(lock, results, fetch=None):
+    """把发生变化来源的跟踪 ref 解析为 40 位 commit；多来源同时变化需人工处理。"""
+    names = sorted({item["provider"] for item in results if item["changed"]})
+    if not names:
+        raise UpdateError("没有需要更新的 Provider")
+    sources = sorted({lock["providers"][name]["source"] for name in names})
+    if len(sources) > 1:
+        raise UpdateError(
+            "多个来源同时变化（%s），请分别提供 --commit 人工处理" % "、".join(sources)
+        )
+    return resolve_source_commit(lock["sources"][sources[0]], fetch=fetch)
+
+
+def check_upstream(lock, fetch=None, ref_overrides=None):
+    """按锁中的固定来源和跟踪 ref（或固定 commit）拉取上游内容并比较哈希。"""
     if fetch is None:
         fetch = fetch_url
+    ref_overrides = ref_overrides or {}
     results = []
     sources = lock["sources"]
     for name in sorted(lock["providers"]):
         entry = lock["providers"][name]
-        source = sources[entry["source"]]
-        url = upstream_url(source, entry)
+        source_name = entry["source"]
+        source = sources[source_name]
+        url = upstream_url(source, entry, ref=ref_overrides.get(source_name))
         try:
             payload = fetch(url)
         except Exception as exc:
@@ -119,19 +138,12 @@ def public_results(results):
     ]
 
 
-def _atomic_write(path, data):
-    path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_bytes(data)
-    temporary.replace(path)
-
-
 def _write_lock(lock, root):
-    path = Path(root) / "providers" / "lock.yaml"
+    path = Path(root) / LOCK_RELATIVE
     text = LOCK_HEADER + yaml.safe_dump(
-        lock, allow_unicode=True, sort_keys=False, width=4096
+        lock, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096
     )
-    path.write_text(text, encoding="utf-8", newline="\n")
+    write_atomic(path, text)
 
 
 def apply_updates(lock, results, commit, root=ROOT):
@@ -141,6 +153,7 @@ def apply_updates(lock, results, commit, root=ROOT):
         return []
     if not isinstance(commit, str) or not COMMIT_RE.match(commit):
         raise UpdateError("更新必须提供 40 位小写 commit")
+    root = Path(root)
     prepared = []
     for item in changed:
         name = item["provider"]
@@ -149,24 +162,23 @@ def apply_updates(lock, results, commit, root=ROOT):
         entry["commit"] = commit
         entry["sha256"] = hashlib.sha256(data).hexdigest()
         entry["bytes"] = len(data)
+        snapshot = _snapshot_path(entry, root)
         parse_provider_payload(entry, data)
-        prepared.append((name, entry, data))
-    root = Path(root)
-    for name, entry, data in prepared:
-        snapshot = root / entry["snapshot"]
-        _atomic_write(snapshot, data)
+        prepared.append((name, entry, snapshot, data))
+    updated_lock = {
+        key: (dict(value) if key == "providers" else value)
+        for key, value in lock.items()
+    }
+    for name, entry, snapshot, data in prepared:
+        write_atomic(snapshot, data)
+        updated_lock["providers"][name] = entry
         lock["providers"][name] = entry
-    _write_lock(lock, root)
-    return [name for name, _entry, _data in prepared]
+    _write_lock(updated_lock, root)
+    return [name for name, _entry, _snapshot, _data in prepared]
 
 
 def _write_json(path, data):
-    path = Path(path)
-    path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    write_atomic(Path(path), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def main(argv=None):
@@ -184,12 +196,31 @@ def main(argv=None):
         parser.error("必须且只能指定 --check 或 --apply")
     try:
         lock = load_provider_lock(args.root)
-        results = check_upstream(lock)
+        ref_overrides = {}
+        commit = None
+        if args.apply:
+            # 先解析固定 commit，再按该 commit 拉取快照，消除分支移动导致的 TOCTOU 竞态。
+            if args.commit:
+                if not COMMIT_RE.match(args.commit):
+                    raise UpdateError("更新必须提供 40 位小写 commit")
+                for source_name in lock["sources"]:
+                    ref_overrides[source_name] = args.commit
+            elif len(lock["sources"]) == 1:
+                only_source = next(iter(lock["sources"]))
+                ref_overrides[only_source] = resolve_source_commit(lock["sources"][only_source])
+        results = check_upstream(lock, ref_overrides=ref_overrides)
         changed = any(item["changed"] for item in results)
         branch = None
-        commit = None
         if args.apply and changed:
-            commit = args.commit or resolve_commit(lock, results)
+            changed_sources = sorted(
+                {lock["providers"][item["provider"]]["source"] for item in results if item["changed"]}
+            )
+            if args.commit:
+                commit = args.commit
+            elif len(changed_sources) == 1 and changed_sources[0] in ref_overrides:
+                commit = ref_overrides[changed_sources[0]]
+            else:
+                commit = resolve_commit(lock, results)
             updated = apply_updates(lock, results, commit, args.root)
             branch = BRANCH_PREFIX + commit[:12]
             print("已更新 Provider：%s" % "、".join(updated))

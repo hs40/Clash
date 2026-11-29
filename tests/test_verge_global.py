@@ -163,7 +163,7 @@ class ScriptStructureTest(unittest.TestCase):
 
     def test_group_order_is_fixed(self):
         self.assertEqual(
-            verge_global.GROUP_ORDER,
+            list(verge_global.GROUP_ORDER),
             [
                 "PROXY", "Google", "OpenAI", "Claude", "Cursor", "自动选择",
                 "香港节点", "台湾节点", "日本节点", "韩国节点",
@@ -218,7 +218,7 @@ class ScriptBehaviorTest(unittest.TestCase):
     def test_group_names_and_types_follow_fixed_order(self):
         self.assertEqual(
             [group["name"] for group in self.result["proxy-groups"]],
-            verge_global.GROUP_ORDER,
+            list(verge_global.GROUP_ORDER),
         )
         self.assertEqual(self.groups["PROXY"]["type"], "select")
         for name in ("Google", "OpenAI"):

@@ -234,7 +234,6 @@ def build_release(version, root=ROOT, out=None):
     diff_text = render_config_diff(version, configs, previous)
     (target / "CONFIG-DIFF.md").write_text(diff_text, encoding="utf-8", newline="\n")
 
-    files = []
     for platform in PLATFORMS:
         text = build.dump_yaml(configs[platform])
         config_path = target / platform / "config.yaml"
@@ -250,13 +249,11 @@ def build_release(version, root=ROOT, out=None):
                 "CONFIG-DIFF.md": diff_text,
             },
         )
-        files.extend([config_path, archive_path])
 
     notes_path = target / "RELEASE-NOTES.md"
     notes_path.write_text(
         render_release_notes(version, configs), encoding="utf-8", newline="\n"
     )
-    files.append(notes_path)
 
     relative_files = sorted(
         path.relative_to(target).as_posix()
@@ -310,6 +307,8 @@ def verify_release(directory):
     directory = Path(directory)
     if not directory.is_dir():
         raise ReleaseError("发布目录不存在：%s" % directory)
+    if not VERSION_RE.match(directory.name):
+        raise ReleaseError("发布目录名必须是 SemVer 版本：%r" % directory.name)
     sums_path = directory / "SHA256SUMS"
     entries = _parse_sums(sums_path)
     assets = set(_asset_names(directory.name))
@@ -351,21 +350,9 @@ def verify_release(directory):
     if extra:
         raise ReleaseError("发布包包含未预期文件：%s" % ", ".join(extra))
 
-    for name in (
-        "RELEASE-NOTES.md",
-        "THIRD_PARTY_NOTICES.md",
-        "LICENSE-metacubex.txt",
-        "CONFIG-DIFF.md",
-    ):
-        if name not in actual:
-            raise ReleaseError("发布包缺少 %s" % name)
     for platform in PLATFORMS:
         config_path = directory / platform / "config.yaml"
         archive_path = directory / ("%s-%s.zip" % (platform, directory.name))
-        if config_path.relative_to(directory).as_posix() not in actual:
-            raise ReleaseError("发布包缺少 %s/config.yaml" % platform)
-        if archive_path.relative_to(directory).as_posix() not in actual:
-            raise ReleaseError("发布包缺少 %s" % archive_path.name)
         try:
             cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
@@ -387,12 +374,18 @@ def verify_release(directory):
                     raise ReleaseError("%s 包含未预期文件：%s" % (archive_path.name, names))
                 zipped = archive.read("config.yaml")
                 zipped_diff = archive.read("CONFIG-DIFF.md")
+                zipped_notices = archive.read("THIRD_PARTY_NOTICES.md")
+                zipped_license = archive.read("LICENSE-metacubex.txt")
         except zipfile.BadZipFile as exc:
             raise ReleaseError("%s 不是有效 zip：%s" % (archive_path.name, exc))
         if zipped != config_path.read_bytes():
             raise ReleaseError("%s 内 config.yaml 与发布配置不一致" % archive_path.name)
         if zipped_diff != (directory / "CONFIG-DIFF.md").read_bytes():
             raise ReleaseError("%s 内 CONFIG-DIFF.md 与发布报告不一致" % archive_path.name)
+        if zipped_notices != (directory / "THIRD_PARTY_NOTICES.md").read_bytes():
+            raise ReleaseError("%s 内 THIRD_PARTY_NOTICES.md 与发布目录不一致" % archive_path.name)
+        if zipped_license != (directory / "LICENSE-metacubex.txt").read_bytes():
+            raise ReleaseError("%s 内 LICENSE-metacubex.txt 与发布目录不一致" % archive_path.name)
     return {"version": directory.name, "files": sorted(actual)}
 
 

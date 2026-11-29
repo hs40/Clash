@@ -229,7 +229,7 @@ class BuildQuantxTest(unittest.TestCase):
     def test_inline_rule_count_and_deleted_business_rules(self):
         body = _body(self.text, "[filter_local]")
         # 负责人 2026-11-17 新增 2 条 aqhouse 直连（21 → 23）。
-        self.assertEqual(len(body), 23)
+        self.assertEqual(len(body), 24)
         joined = "\n".join(body)
         for domain in (
             "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",

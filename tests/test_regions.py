@@ -19,7 +19,7 @@ class RegionNamesTest(unittest.TestCase):
     def test_region_groups_are_the_confirmed_seven(self):
         self.assertEqual(
             regions.REGION_GROUPS,
-            ["香港节点", "台湾节点", "日本节点", "韩国节点", "狮城节点", "美国节点", "其他节点"],
+            ("香港节点", "台湾节点", "日本节点", "韩国节点", "狮城节点", "美国节点", "其他节点"),
         )
 
 

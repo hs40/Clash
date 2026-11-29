@@ -10,7 +10,9 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from yaml_io import REPO_ROOT
+
+ROOT = REPO_ROOT
 STATUSES = ("通过", "失败", "错误", "跳过")
 
 
@@ -25,15 +27,18 @@ class _RecordingResult(unittest.TestResult):
         self.records = []
         self._started = 0.0
         self._status = ("未知", "")
+        self._subtest_details = []
 
     def startTest(self, test):
         super().startTest(test)
         self._started = time.perf_counter()
         self._status = ("通过", "")
+        self._subtest_details = []
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self._status = ("通过", "")
+        if self._status[0] not in ("失败", "错误"):
+            self._status = ("通过", "")
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
@@ -42,6 +47,18 @@ class _RecordingResult(unittest.TestResult):
     def addError(self, test, err):
         super().addError(test, err)
         self._status = ("错误", self._exc_info_to_string(err, test))
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is None:
+            return
+        detail = "[%s]\n%s" % (subtest, self._exc_info_to_string(err, subtest))
+        self._subtest_details.append(detail)
+        if issubclass(err[0], test.failureException):
+            if self._status[0] != "错误":
+                self._status = ("失败", "\n".join(self._subtest_details))
+        else:
+            self._status = ("错误", "\n".join(self._subtest_details))
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)

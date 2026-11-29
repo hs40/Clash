@@ -6,10 +6,17 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
+from yaml_io import REPO_ROOT
+
+ROOT = REPO_ROOT
 FULL_SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
-SECRETS_RE = re.compile(r"\$\{\{\s*secrets\.", re.IGNORECASE)
-PUSH_MAIN_RE = re.compile(r"git\s+push\s+(?:[^\n]*\s)?(?:origin\s+)?(?:HEAD:)?main\b")
+SECRETS_RE = re.compile(
+    r"\$\{\{\s*(?:secrets\s*(?:\.|\[)|toJSON\s*\(\s*secrets\s*\))",
+    re.IGNORECASE,
+)
+PUSH_MAIN_RE = re.compile(
+    r"git\s+(?:[^\n]*\s)?push\s+(?:[^\n]*\s)?(?:origin\s+)?(?:HEAD:|refs/heads/)?main\b"
+)
 REQUIRED_CODEOWNER_PATTERNS = (
     "*",
     "/.github/",
@@ -19,6 +26,7 @@ REQUIRED_CODEOWNER_PATTERNS = (
     "/docs/REQUIREMENTS.md",
 )
 OWNER = "@hs40"
+PROVIDER_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
 
 
 def _load_yaml(text):
@@ -43,15 +51,88 @@ def _walk_uses(value):
             yield from _walk_uses(item)
 
 
-def check_workflow(text):
+def _run_scripts(jobs):
+    """提取所有 job.steps[*].run 的有效命令文本（忽略注释行）。"""
+    lines = []
+    for job in (jobs or {}).values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            run_text = step.get("run")
+            if isinstance(run_text, str):
+                for line in run_text.splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#"):
+                        lines.append(stripped)
+    return "\n".join(lines)
+
+
+def _check_common_workflow(text, allowed_job_permissions=None):
+    """三个工作流共用的基础安全策略检查。"""
     data, errors = _load_yaml(text)
     if data is None:
-        return errors
+        return None, None, "", errors
 
     if "pull_request_target" in text:
         errors.append("不允许使用 pull_request_target")
     if SECRETS_RE.search(text):
         errors.append("工作流不得引用 Secrets 上下文")
+
+    event = data.get("on")
+    if isinstance(event, str):
+        event = {event: None}
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        errors.append("工作流缺少 jobs")
+    else:
+        for name, job in jobs.items():
+            if not isinstance(job, dict):
+                errors.append("job %s 必须是映射" % name)
+                continue
+            if job.get("runs-on") != "windows-latest":
+                errors.append("job %s 必须使用 windows-latest" % name)
+            job_perms = job.get("permissions")
+            if job_perms is not None:
+                if not isinstance(job_perms, dict):
+                    errors.append("job %s 的 permissions 必须是映射" % name)
+                elif allowed_job_permissions is None:
+                    if any(val != "read" for val in job_perms.values()):
+                        errors.append("job %s 的 permissions 必须全部为只读（read）" % name)
+                else:
+                    for key, val in job_perms.items():
+                        if allowed_job_permissions.get(key) != val and val != "read":
+                            errors.append(
+                                "job %s 的 permissions 越权：%s: %s" % (name, key, val)
+                            )
+
+    for uses in _walk_uses(data.get("jobs")):
+        if not isinstance(uses, str) or not FULL_SHA_RE.match(uses):
+            errors.append("Action 必须固定完整 SHA：%r" % (uses,))
+
+    for name, job in (jobs or {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            uses = step.get("uses", "")
+            if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+                with_block = step.get("with") or {}
+                if with_block.get("persist-credentials") != "false":
+                    errors.append(
+                        "checkout 必须设置 persist-credentials: false（job %s）" % name
+                    )
+
+    return data, event, _run_scripts(jobs), errors
+
+
+def check_workflow(text):
+    data, event, _run_text, errors = _check_common_workflow(text, allowed_job_permissions=None)
+    if data is None:
+        return errors
 
     permissions = data.get("permissions")
     if not isinstance(permissions, dict):
@@ -61,9 +142,6 @@ def check_workflow(text):
     elif permissions.get("contents") != "read":
         errors.append("permissions 缺少 contents: read")
 
-    event = data.get("on")
-    if isinstance(event, str):
-        event = {event: None}
     if not isinstance(event, dict) or "pull_request" not in event:
         errors.append("工作流必须响应 pull_request")
     push = event.get("push") if isinstance(event, dict) else None
@@ -71,58 +149,20 @@ def check_workflow(text):
     if not isinstance(branches, list) or "main" not in branches:
         errors.append("工作流必须在 push main 时运行")
 
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        errors.append("工作流缺少 jobs")
-    else:
-        for name, job in jobs.items():
-            if not isinstance(job, dict):
-                errors.append("job %s 必须是映射" % name)
-                continue
-            if job.get("runs-on") != "windows-latest":
-                errors.append("job %s 必须使用 windows-latest" % name)
-
-    for uses in _walk_uses(data.get("jobs")):
-        if not isinstance(uses, str) or not FULL_SHA_RE.match(uses):
-            errors.append("Action 必须固定完整 SHA：%r" % (uses,))
-
-    for name, job in (jobs or {}).items():
-        if not isinstance(job, dict):
-            continue
-        for step in job.get("steps") or []:
-            if not isinstance(step, dict):
-                continue
-            uses = step.get("uses", "")
-            if isinstance(uses, str) and uses.startswith("actions/checkout@"):
-                with_block = step.get("with") or {}
-                if with_block.get("persist-credentials") != "false":
-                    errors.append(
-                        "checkout 必须设置 persist-credentials: false（job %s）" % name
-                    )
-
     return errors
-
-
-PROVIDER_PERMISSIONS = {"contents": "write", "pull-requests": "write"}
 
 
 def check_provider_workflow(text):
     """检查每周 Provider 检查工作流：只允许建分支与 PR，不得推送 main。"""
-    data, errors = _load_yaml(text)
+    data, event, run_text, errors = _check_common_workflow(
+        text, allowed_job_permissions=PROVIDER_PERMISSIONS
+    )
     if data is None:
         return errors
-    if "pull_request_target" in text:
-        errors.append("不允许使用 pull_request_target")
-    if SECRETS_RE.search(text):
-        errors.append("工作流不得引用 Secrets 上下文")
-    permissions = data.get("permissions")
-    if permissions != PROVIDER_PERMISSIONS:
+    if data.get("permissions") != PROVIDER_PERMISSIONS:
         errors.append(
             "Provider 工作流 permissions 必须为 contents: write、pull-requests: write"
         )
-    event = data.get("on")
-    if isinstance(event, str):
-        event = {event: None}
     if not isinstance(event, dict):
         errors.append("Provider 工作流缺少 on 配置")
     else:
@@ -130,59 +170,30 @@ def check_provider_workflow(text):
             errors.append("Provider 工作流必须包含 schedule")
         if "workflow_dispatch" not in event:
             errors.append("Provider 工作流必须支持 workflow_dispatch")
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        errors.append("工作流缺少 jobs")
-    else:
-        for name, job in jobs.items():
-            if not isinstance(job, dict):
-                errors.append("job %s 必须是映射" % name)
-                continue
-            if job.get("runs-on") != "windows-latest":
-                errors.append("job %s 必须使用 windows-latest" % name)
-    for uses in _walk_uses(data.get("jobs")):
-        if not isinstance(uses, str) or not FULL_SHA_RE.match(uses):
-            errors.append("Action 必须固定完整 SHA：%r" % (uses,))
-    for name, job in (jobs or {}).items():
-        if not isinstance(job, dict):
-            continue
-        for step in job.get("steps") or []:
-            if not isinstance(step, dict):
-                continue
-            uses = step.get("uses", "")
-            if isinstance(uses, str) and uses.startswith("actions/checkout@"):
-                with_block = step.get("with") or {}
-                if with_block.get("persist-credentials") != "false":
-                    errors.append(
-                        "checkout 必须设置 persist-credentials: false（job %s）" % name
-                    )
-    if "update_providers.py --check" not in text:
+
+    if "update_providers.py --check" not in run_text:
         errors.append("Provider 工作流必须运行 update_providers.py --check")
-    if "gh pr create" not in text:
+    if "gh pr create" not in run_text:
         errors.append("Provider 工作流必须创建 PR，不得只开 issue")
-    if "gh issue create" in text:
+    if "gh issue create" in run_text:
         errors.append("Provider 工作流不得再创建 issue")
-    if "gh pr merge" in text:
+    if "gh pr merge" in run_text:
         errors.append("Provider 工作流不得自动合并 PR")
-    if PUSH_MAIN_RE.search(text):
+    if PUSH_MAIN_RE.search(run_text):
         errors.append("Provider 工作流不得推送 main")
     return errors
 
 
 def check_release_workflow(text):
     """检查发布工作流：仅 tag 触发，只允许 contents: write，动作固定 SHA。"""
-    data, errors = _load_yaml(text)
+    release_perms = {"contents": "write"}
+    data, event, run_text, errors = _check_common_workflow(
+        text, allowed_job_permissions=release_perms
+    )
     if data is None:
         return errors
-    if "pull_request_target" in text:
-        errors.append("不允许使用 pull_request_target")
-    if SECRETS_RE.search(text):
-        errors.append("工作流不得引用 Secrets 上下文")
-    if data.get("permissions") != {"contents": "write"}:
+    if data.get("permissions") != release_perms:
         errors.append("Release 工作流 permissions 必须仅为 contents: write")
-    event = data.get("on")
-    if isinstance(event, str):
-        event = {event: None}
     if not isinstance(event, dict):
         errors.append("Release 工作流缺少 on 配置")
     else:
@@ -192,35 +203,10 @@ def check_release_workflow(text):
             errors.append("Release 工作流必须由 v* tag 触发")
         if "pull_request" in event:
             errors.append("Release 工作流不得由 pull_request 触发")
-    jobs = data.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        errors.append("工作流缺少 jobs")
-    else:
-        for name, job in jobs.items():
-            if not isinstance(job, dict):
-                errors.append("job %s 必须是映射" % name)
-                continue
-            if job.get("runs-on") != "windows-latest":
-                errors.append("job %s 必须使用 windows-latest" % name)
-    for uses in _walk_uses(data.get("jobs")):
-        if not isinstance(uses, str) or not FULL_SHA_RE.match(uses):
-            errors.append("Action 必须固定完整 SHA：%r" % (uses,))
-    for name, job in (jobs or {}).items():
-        if not isinstance(job, dict):
-            continue
-        for step in job.get("steps") or []:
-            if not isinstance(step, dict):
-                continue
-            uses = step.get("uses", "")
-            if isinstance(uses, str) and uses.startswith("actions/checkout@"):
-                with_block = step.get("with") or {}
-                if with_block.get("persist-credentials") != "false":
-                    errors.append(
-                        "checkout 必须设置 persist-credentials: false（job %s）" % name
-                    )
-    if "release.py --version" not in text or "release.py --verify" not in text:
+
+    if "release.py --version" not in run_text or "release.py --verify" not in run_text:
         errors.append("Release 工作流必须构建并校验发布包")
-    if "gh release create" not in text:
+    if "gh release create" not in run_text:
         errors.append("Release 工作流必须创建 GitHub Release")
     return errors
 
@@ -233,7 +219,8 @@ def check_codeowners(text):
             continue
         parts = line.split()
         if len(parts) < 2:
-            entries.setdefault(parts[0], [])
+            # GitHub CODEOWNERS 语义：后出现的空 owner 规则会清空先前所有权。
+            entries[parts[0]] = []
             continue
         entries[parts[0]] = parts[1:]
 

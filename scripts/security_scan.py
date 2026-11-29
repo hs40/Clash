@@ -4,12 +4,17 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from yaml_io import REPO_ROOT
+
+ROOT = REPO_ROOT
 
 PLACEHOLDER_MARKERS = (
     "PLACEHOLDER",
     "NOT-REAL",
     "NOT_REAL",
+    "NOT-A-REAL",
+    "REAL-SECRET",
+    "OLD-SECRET",
     "EXAMPLE",
     "CHANGEME",
     "CHANGE_ME",
@@ -17,26 +22,25 @@ PLACEHOLDER_MARKERS = (
     "REDACTED",
     "DUMMY",
     "FAKE",
-    "<",
-    ">",
 )
+ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\s]+>$")
 
 # (报告类型, 正则，首个捕获组为待判定的值；无捕获组时整段命中即报告)
 PATTERNS = (
     ("私钥", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("GitHub Token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b")),
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     (
         "疑似密钥赋值",
         re.compile(
             r"(?i)\b(?:password|passwd|pwd|passphrase|p12|secret|token|api[_-]?key|access[_-]?key)\b"
-            r"\s*[:=]\s*['\"]?([^\s'\"]{8,})"
+            r"['\"]?\s*[:=]\s*(?:\"([^\"]{8,})\"|'([^']{8,})'|([^\s'\"()、]{8,}))"
         ),
     ),
     (
         "订阅链接凭据",
         re.compile(
-            r"https?://[^\s]*[?&](?:token|key|secret|sub|subscription|clash)=([^&\s]{8,})"
+            r"(?i)https?://[^\s]*[?&](?:token|key|secret|sub|subscription|clash)=([^&\s]{8,})"
         ),
     ),
     (
@@ -67,19 +71,38 @@ TEXT_SUFFIXES = {
     ".sh",
     ".ps1",
     ".conf",
+    ".env",
+    ".pem",
+    ".key",
+    ".cmd",
+    ".bat",
 }
 TEXT_NAMES = {
     ".gitignore",
     ".gitattributes",
+    ".env",
     "CODEOWNERS",
     "Dockerfile",
     "Makefile",
 }
+MAX_SCAN_BYTES = 2_000_000
 
 
 def _is_placeholder(value):
-    upper = value.upper()
+    text = value.strip()
+    if ANGLE_PLACEHOLDER_RE.match(text):
+        return True
+    upper = text.upper()
     return any(marker in upper for marker in PLACEHOLDER_MARKERS)
+
+
+def _captured_value(match, pattern):
+    if not pattern.groups:
+        return match.group(0)
+    for group in match.groups():
+        if group is not None:
+            return group
+    return match.group(0)
 
 
 def scan_text(text, name="<text>"):
@@ -88,7 +111,7 @@ def scan_text(text, name="<text>"):
     for number, line in enumerate(text.splitlines(), 1):
         for label, pattern in PATTERNS:
             for match in pattern.finditer(line):
-                value = match.group(1) if pattern.groups else match.group(0)
+                value = _captured_value(match, pattern)
                 if pattern.groups and _is_placeholder(value):
                     continue
                 findings.append("%s:%d: %s" % (name, number, label))
@@ -96,7 +119,11 @@ def scan_text(text, name="<text>"):
 
 
 def _is_scannable(path):
-    return path.name in TEXT_NAMES or path.suffix.lower() in TEXT_SUFFIXES
+    return (
+        path.name in TEXT_NAMES
+        or path.name.startswith(".env.")
+        or path.suffix.lower() in TEXT_SUFFIXES
+    )
 
 
 def scan_repository(root=ROOT):
@@ -114,7 +141,12 @@ def scan_repository(root=ROOT):
         if not _is_scannable(path):
             continue
         try:
-            if path.stat().st_size > 2_000_000:
+            size = path.stat().st_size
+            if size > MAX_SCAN_BYTES:
+                print(
+                    "跳过超大文件（%d 字节）：%s" % (size, relative.as_posix()),
+                    file=sys.stderr,
+                )
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
