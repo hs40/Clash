@@ -131,16 +131,24 @@ def load_node_source(path):
     return proxies
 
 
-def build_openclash_config(root, node_source, builder=None,
-                           dns_listen="127.0.0.1:7874"):
-    """生成 OpenClash 配置；只过滤 REALITY short-id，运行时问题交给 -t。"""
-    proxies = load_node_source(node_source)
-    try:
-        good, bad = filter_bad_short_ids(proxies)
-    except PreflightError as exc:
-        raise OpenClashError(str(exc)) from exc
-    if not good:
-        raise OpenClashError("没有可用节点：全部被静态过滤")
+def build_openclash_config_from_proxies(root, proxies, builder=None,
+                                        dns_listen="127.0.0.1:7874",
+                                        filter_nodes=True,
+                                        node_source_mode="local",
+                                        node_source_label=None):
+    """基于给定节点列表生成 OpenClash 配置；filter_nodes=False 时原样保留设备现有节点。"""
+    if not isinstance(proxies, list) or not proxies:
+        raise OpenClashError("节点来源缺少非空 proxies 列表")
+    if filter_nodes:
+        try:
+            good, bad = filter_bad_short_ids(proxies)
+        except PreflightError as exc:
+            raise OpenClashError(str(exc)) from exc
+        if not good:
+            raise OpenClashError("没有可用节点：全部被静态过滤")
+    else:
+        good = list(proxies)
+        bad = []
     try:
         config = (builder or build.build_platform)(
             "openclash", root, proxies=good, dns_listen=dns_listen
@@ -154,12 +162,35 @@ def build_openclash_config(root, node_source, builder=None,
         "static_bad": [item.get("name") for item in bad],
         "usable": len(good),
         "dns_listen": dns_listen,
+        "node_source_mode": node_source_mode,
+        "node_source": node_source_label,
     }
 
 
+def build_openclash_config(root, node_source, builder=None,
+                           dns_listen="127.0.0.1:7874"):
+    """从本地 FIB profile 生成 OpenClash 配置；只过滤 REALITY short-id，运行时问题交给 -t。"""
+    proxies = load_node_source(node_source)
+    return build_openclash_config_from_proxies(
+        root,
+        proxies,
+        builder=builder,
+        dns_listen=dns_listen,
+        filter_nodes=True,
+        node_source_mode="local",
+        node_source_label=str(node_source),
+    )
+
+
 def plan_openclash(root, node_source, ssh, builder=None):
-    """只读规划：设备状态、脱敏差异和当前配置文件哈希。"""
-    built = build_openclash_config(root, node_source, builder)
+    """只读规划：设备状态、脱敏差异和当前配置文件哈希。
+
+    当 node_source 为 None 时，默认直接原样保留旁路由当前运行配置中的 proxies 节点，
+    不更改订阅节点，仅更新规则/策略组/DNS 与平台参数。
+    """
+    built = None
+    if node_source is not None:
+        built = build_openclash_config(root, node_source, builder)
     state = read_state(ssh)
     try:
         before_text = ssh.read_file(state["config_path"])
@@ -169,6 +200,23 @@ def plan_openclash(root, node_source, ssh, builder=None):
         before = yaml.safe_load(before_text) or {}
     except yaml.YAMLError as exc:
         raise OpenClashError("当前 OpenClash 配置 YAML 解析失败：%s" % exc) from exc
+    if not isinstance(before, dict):
+        raise OpenClashError("当前 OpenClash 配置顶层不是映射")
+    if built is None:
+        remote_proxies = before.get("proxies")
+        if not isinstance(remote_proxies, list) or not remote_proxies:
+            raise OpenClashError(
+                "当前 OpenClash 配置（%s）缺少非空 proxies 列表；请使用 --node-source 指定节点来源"
+                % state["config_path"]
+            )
+        built = build_openclash_config_from_proxies(
+            root,
+            remote_proxies,
+            builder=builder,
+            filter_nodes=False,
+            node_source_mode="remote",
+            node_source_label=state["config_path"],
+        )
     safe_before = platform_diff.redact_config(before)
     safe_after = platform_diff.redact_config(built["config"])
     summary = platform_diff.summarize_config(
