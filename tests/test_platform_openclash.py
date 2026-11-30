@@ -363,6 +363,19 @@ class ProxyAuthTest(unittest.TestCase):
         self.assertNotIn("--proxy-user", command)
         self.assertNotIn("alice:s3cr3t", command)
 
+    def test_proxy_requires_auth_detects_407_without_touching_ssh(self):
+        ssh = FakeSsh()
+        self.assertTrue(
+            platform_openclash.proxy_requires_auth(
+                ssh,
+                probe_fn=lambda *a, **kw: (_ for _ in ()).throw(
+                    RuntimeError("Tunnel connection failed: 407 Proxy Authentication Required")
+                ),
+            )
+        )
+        self.assertFalse(platform_openclash.proxy_requires_auth(ssh, probe_fn=lambda *a, **kw: 204))
+        self.assertEqual(ssh.calls, [])
+
 
 class VerifyTest(unittest.TestCase):
     def test_checks_proxy_dns_http_and_device_curl(self):
