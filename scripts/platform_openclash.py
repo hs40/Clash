@@ -321,6 +321,23 @@ def proxy_requires_auth(ssh, probe_fn=None):
         return "407" in str(exc)
 
 
+def verify_proxy_auth(ssh, proxy_auth, probe_fn=None):
+    """部署前预检一次性代理凭据是否通过 7893 认证（仅在内存使用，不落盘）。"""
+    if not proxy_auth or ":" not in proxy_auth:
+        return False, "凭据格式需包含用户名与密码"
+    proxy_url = _proxy_url(ssh)
+    probe = probe_fn or platform_probe.http_status
+    try:
+        status = probe(
+            platform_probe.GSTATIC_URL, proxy=proxy_url, proxy_auth=proxy_auth, timeout=6.0
+        )
+        if status == 204:
+            return True, None
+        return False, "返回 HTTP %s" % status
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _test_config(ssh):
     command = (
         "umask 077 && testdir=$(mktemp -d /etc/openclash/.platform-test.XXXXXX) && "

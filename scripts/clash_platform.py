@@ -239,6 +239,40 @@ def cmd_plan(args, parser):
     return EXIT_OK
 
 
+def _prompt_openclash_proxy_auth(ssh, attempts=3):
+    """部署前交互获取并预检一次性 7893 代理凭据，避免凭据错误导致无谓重启与回滚。"""
+    print(
+        "检测到 OpenClash 代理端口 %d 开启了认证（可在 OpenClash LuCI「全局设置 -> 访问控制」查看）。"
+        % platform_openclash.PORT,
+        flush=True,
+    )
+    for idx in range(1, attempts + 1):
+        try:
+            first = input("请输入代理用户名（或直接输入 用户名:密码，留空取消部署）：").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if not first:
+            return None
+        if ":" in first:
+            candidate = first
+        else:
+            try:
+                secret = getpass.getpass("请输入代理密码（输入不回显）：")
+            except (EOFError, KeyboardInterrupt):
+                return None
+            candidate = "%s:%s" % (first, secret)
+        ok, detail = platform_openclash.verify_proxy_auth(ssh, candidate)
+        if ok:
+            print("代理凭据预检通过，开始部署 OpenClash...", flush=True)
+            return candidate
+        print(
+            "代理凭据预检未通过（第 %d/%d 次）：%s" % (idx, attempts, detail),
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
 def cmd_deploy(args, parser):
     platform = _require_platform(args, parser, allow_all=False)
     if not args.apply:
@@ -270,15 +304,10 @@ def cmd_deploy(args, parser):
     one_time_proxy_auth = None
     if platform == "openclash" and not os.environ.get(platform_openclash.PROXY_AUTH_ENV):
         if _stdin_is_console() and platform_openclash.proxy_requires_auth(ssh):
-            try:
-                entered = getpass.getpass(
-                    "检测到 OpenClash 代理端口 %d 开启了认证，请输入一次性验收凭据（格式 用户名:密码，输入不回显，留空将无法通过 HTTP 验收）："
-                    % platform_openclash.PORT
-                ).strip()
-            except (EOFError, KeyboardInterrupt):
-                entered = ""
-            if entered:
-                one_time_proxy_auth = entered
+            one_time_proxy_auth = _prompt_openclash_proxy_auth(ssh)
+            if not one_time_proxy_auth:
+                print("未通过代理凭据预检，已取消部署，未做任何修改", file=sys.stderr, flush=True)
+                return EXIT_UNCONFIRMED
 
     run = platform_state.create_run(platform, state=args.state)
     platform_state.write_text(run["diff"], plan.get("diff") or "配置内容无变化\n")

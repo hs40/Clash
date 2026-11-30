@@ -185,7 +185,9 @@ class DeployFlowTest(unittest.TestCase):
                     mock.patch.object(cli, "_ssh", return_value=object()), \
                     mock.patch.object(cli, "_stdin_is_console", return_value=True), \
                     mock.patch.object(cli.platform_openclash, "proxy_requires_auth", return_value=True), \
-                    mock.patch.object(cli.getpass, "getpass", return_value="u:p"), \
+                    mock.patch("builtins.input", return_value="u"), \
+                    mock.patch.object(cli.getpass, "getpass", return_value="p"), \
+                    mock.patch.object(cli.platform_openclash, "verify_proxy_auth", return_value=(True, None)), \
                     mock.patch.object(cli.platform_openclash, "apply_openclash", return_value={"ok": True}), \
                     mock.patch.object(cli.platform_openclash, "verify_openclash", return_value={"passed": True}) as mock_verify, \
                     mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -197,6 +199,42 @@ class DeployFlowTest(unittest.TestCase):
         reports = list(state_dir.rglob("report.json"))
         self.assertEqual(len(reports), 1)
         self.assertNotIn("u:p", reports[0].read_text(encoding="utf-8"))
+
+    def test_openclash_deploy_aborts_before_apply_when_proxy_auth_precheck_fails(self):
+        cli = load_platform_module()
+        state_dir = Path(tempfile.mkdtemp(prefix="clash-platform-state-")) / "state"
+        summary = platform_diff.summarize_config(
+            {"rules": ["MATCH,PROXY"]},
+            {"rules": ["DOMAIN,example.com,DIRECT", "MATCH,PROXY"]},
+            files=["/etc/openclash/config/clash-platform.yaml"],
+        )
+        plan = {
+            "built": {"dns_listen": "127.0.0.1:7874", "total": 1, "usable": 1, "static_bad": [],
+                      "node_source_mode": "remote", "node_source": "/etc/openclash/config/clash-platform.yaml"},
+            "state": {"config_path": "/etc/openclash/config/clash-platform.yaml"},
+            "summary": summary,
+            "diff": "changed\n",
+        }
+        args = argparse.Namespace(
+            platform="openclash", apply=True, yes=True, state=state_dir,
+            json=False, diff=False, appdir=None, mihomo=None, workdir=None,
+            profile=None, node_source=None, backup_dir=None, root=ROOT,
+        )
+        parser = argparse.ArgumentParser()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLASH_PROXY_AUTH", None)
+            with mock.patch.object(cli, "_make_plan", return_value=plan), \
+                    mock.patch.object(cli, "_ssh", return_value=object()), \
+                    mock.patch.object(cli, "_stdin_is_console", return_value=True), \
+                    mock.patch.object(cli.platform_openclash, "proxy_requires_auth", return_value=True), \
+                    mock.patch("builtins.input", return_value=""), \
+                    mock.patch.object(cli.platform_openclash, "apply_openclash") as mock_apply, \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = cli.cmd_deploy(args, parser)
+        self.assertEqual(code, cli.EXIT_UNCONFIRMED)
+        mock_apply.assert_not_called()
+        self.assertFalse(state_dir.exists())
 
 
 class IntegrityGuardTest(unittest.TestCase):
