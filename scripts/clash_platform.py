@@ -257,10 +257,10 @@ def _prompt_openclash_proxy_auth(ssh, attempts=3):
             candidate = first
         else:
             try:
-                secret = getpass.getpass("请输入代理密码（输入不回显）：")
+                second = getpass.getpass("请输入代理密码（输入不回显）：")
             except (EOFError, KeyboardInterrupt):
                 return None
-            candidate = "%s:%s" % (first, secret)
+            candidate = "%s:%s" % (first, second)
         ok, detail = platform_openclash.verify_proxy_auth(ssh, candidate)
         if ok:
             print("代理凭据预检通过，开始部署 OpenClash...", flush=True)
