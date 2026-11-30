@@ -5,29 +5,35 @@ import ctypes
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-try:
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import win_ps
+from yaml_io import REPO_ROOT, PlatformError
+
+if __name__ != "__main__" or "--set-autostart" not in sys.argv:
     import explain as explain_mod
     import platform_openclash
     import platform_overview
     import platform_state
     import platform_windows
     import verge_apply
-    import win_ps
     from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
-    from yaml_io import REPO_ROOT, PlatformError
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import explain as explain_mod
-    import platform_openclash
-    import platform_overview
-    import platform_state
-    import platform_windows
-    import verge_apply
-    import win_ps
-    from platform_ssh import DEFAULT_HOST, DEFAULT_PORT, DEFAULT_USER, SshRunner
-    from yaml_io import REPO_ROOT, PlatformError
+else:
+    explain_mod = None
+    platform_openclash = None
+    platform_overview = None
+    platform_state = None
+    platform_windows = None
+    verge_apply = None
+    DEFAULT_HOST = "192.168.2.10"
+    DEFAULT_PORT = 22
+    DEFAULT_USER = "root"
+    SshRunner = None
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "ClashPlatformTray"
@@ -97,7 +103,7 @@ def _create_startup_shortcut(shortcut_path, target_exe, arguments, working_dir, 
     win_ps.run_powershell(script, runner=ps_runner)
 
 
-def build_elevated_autostart_args(enabled, root=REPO_ROOT, shortcut_path=None):
+def build_elevated_autostart_args(enabled, root=REPO_ROOT, shortcut_path=None, error_file=None):
     """构造无黑框提权子进程修改开机自启的命令行参数列表。"""
     root = Path(root)
     args = [
@@ -109,6 +115,8 @@ def build_elevated_autostart_args(enabled, root=REPO_ROOT, shortcut_path=None):
     ]
     if shortcut_path is not None:
         args.extend(["--shortcut-path", str(shortcut_path)])
+    if error_file is not None:
+        args.extend(["--error-file", str(error_file)])
     return args
 
 
@@ -153,7 +161,12 @@ def _run_elevated_autostart(enabled, root=REPO_ROOT, shortcut_path=None, timeout
     kernel32.CloseHandle.restype = wintypes.BOOL
 
     pythonw, _app_script = autostart_target(root=root)
-    cli_args = build_elevated_autostart_args(enabled, root=root, shortcut_path=shortcut_path)
+    fd, err_path = tempfile.mkstemp(prefix="clash-autostart-", suffix=".log")
+    os.close(fd)
+    err_file = Path(err_path)
+    cli_args = build_elevated_autostart_args(
+        enabled, root=root, shortcut_path=shortcut_path, error_file=err_file
+    )
 
     sei = SHELLEXECUTEINFOW()
     sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
@@ -164,24 +177,37 @@ def _run_elevated_autostart(enabled, root=REPO_ROOT, shortcut_path=None, timeout
     sei.lpDirectory = str(Path(root))
     sei.nShow = 0  # SW_HIDE
 
-    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
-        err = ctypes.get_last_error()
-        if err == ERROR_CANCELLED:
-            raise PlatformError("已取消 UAC 授权，未能修改开机自启")
-        raise PlatformError("提权修改开机自启启动失败（WinError %d）" % err)
-
-    hproc = sei.hProcess
-    if not hproc:
-        return
     try:
-        wait_rc = kernel32.WaitForSingleObject(hproc, int(timeout * 1000))
-        if wait_rc != WAIT_OBJECT_0:
-            raise PlatformError("提权修改开机自启超时（%.1fs）" % timeout)
-        exit_code = wintypes.DWORD(0)
-        if kernel32.GetExitCodeProcess(hproc, ctypes.byref(exit_code)) and exit_code.value != 0:
-            raise PlatformError("提权修改开机自启执行失败（退出码 %d）" % exit_code.value)
+        if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+            err = ctypes.get_last_error()
+            if err == ERROR_CANCELLED:
+                raise PlatformError("已取消 UAC 授权，未能修改开机自启")
+            raise PlatformError("提权修改开机自启启动失败（WinError %d）" % err)
+
+        hproc = sei.hProcess
+        if not hproc:
+            return
+        try:
+            wait_rc = kernel32.WaitForSingleObject(hproc, int(timeout * 1000))
+            if wait_rc != WAIT_OBJECT_0:
+                raise PlatformError("提权修改开机自启超时（%.1fs）" % timeout)
+            exit_code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(hproc, ctypes.byref(exit_code)) and exit_code.value != 0:
+                detail = ""
+                try:
+                    detail = err_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                if detail:
+                    raise PlatformError("提权修改开机自启失败：%s" % detail)
+                raise PlatformError("提权修改开机自启执行失败（退出码 %d）" % exit_code.value)
+        finally:
+            kernel32.CloseHandle(hproc)
     finally:
-        kernel32.CloseHandle(hproc)
+        try:
+            err_file.unlink()
+        except OSError:
+            pass
 
 
 class _WinRegBackend:
@@ -461,11 +487,27 @@ class TrayController:
             return ["cmd.exe", "/k", "call", script, "openclash", target]
         raise PlatformError("不支持的 OpenClash 终端操作：%r" % (action,))
 
-    def launch_openclash_terminal(self, action, backup_dir=None):
-        """在独立终端中运行 OpenClash 部署或回滚（不阻塞 GUI，保留交互确认）。"""
+    def launch_openclash_terminal(self, action, backup_dir=None, integrity_fn=None):
+        """在独立终端中运行 OpenClash 部署或回滚（不阻塞 GUI，保留交互确认）。
+
+        若托盘自身处于 Low 完整性级别（S-1-16-4096），普通子进程会因 Windows MIC
+        无法访问 ssh-agent 命名管道而报 Permission denied；此时自动按需提权启动终端。
+        """
         if os.name != "nt":
             raise PlatformError("仅 Windows 支持终端启动")
         args = self.build_openclash_terminal_args(action, backup_dir=backup_dir)
+        try:
+            level = (integrity_fn or win_ps.integrity_level)()
+        except Exception:
+            level = "unknown"
+        if level == "low":
+            cmd_params = subprocess.list2cmdline(args[1:])
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", "cmd.exe", cmd_params, str(self.root), 1
+            )
+            if rc <= 32:
+                raise PlatformError("UAC 提权启动 OpenClash 终端被取消或失败（返回码 %d）" % rc)
+            return True
         subprocess.Popen(args, cwd=str(self.root), creationflags=subprocess.CREATE_NEW_CONSOLE)
         return True
 
@@ -481,21 +523,50 @@ class TrayController:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Clash 托盘辅助命令")
-    parser.add_argument("--set-autostart", choices=("on", "off"), required=True)
-    parser.add_argument("--root", type=Path, default=REPO_ROOT)
-    parser.add_argument("--shortcut-path", type=Path, default=None)
-    args = parser.parse_args(argv)
-    backend = _WinRegBackend(
-        root=args.root,
-        shortcut_path=args.shortcut_path,
-        elevate_fn=False,
-    )
-    if args.set_autostart == "on":
-        backend.set(autostart_command(args.root))
-    else:
-        backend.delete()
-    return 0
+    # pythonw.exe 下 sys.stdout/sys.stderr 可能为 None，先兜底重定向避免打印崩溃。
+    opened_nulls = []
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    if sys.stdout is None:
+        h = open(os.devnull, "w", encoding="utf-8")
+        opened_nulls.append(h)
+        sys.stdout = h
+    if sys.stderr is None:
+        h = open(os.devnull, "w", encoding="utf-8")
+        opened_nulls.append(h)
+        sys.stderr = h
+    try:
+        parser = argparse.ArgumentParser(description="Clash 托盘辅助命令")
+        parser.add_argument("--set-autostart", choices=("on", "off"), required=True)
+        parser.add_argument("--root", type=Path, default=REPO_ROOT)
+        parser.add_argument("--shortcut-path", type=Path, default=None)
+        parser.add_argument("--error-file", type=Path, default=None)
+        args = parser.parse_args(argv)
+        try:
+            backend = _WinRegBackend(
+                root=args.root,
+                shortcut_path=args.shortcut_path,
+                elevate_fn=False,
+            )
+            if args.set_autostart == "on":
+                backend.set(autostart_command(args.root))
+            else:
+                backend.delete()
+            return 0
+        except Exception as exc:
+            if args.error_file is not None:
+                try:
+                    Path(args.error_file).write_text(str(exc), encoding="utf-8")
+                except OSError:
+                    pass
+            print("错误：%s" % exc, file=sys.stderr)
+            return 1
+    finally:
+        sys.stdout, sys.stderr = orig_stdout, orig_stderr
+        for handle in opened_nulls:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

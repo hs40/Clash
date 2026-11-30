@@ -56,6 +56,23 @@ if /I "%PLATFORM%"=="windows" (
         powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:CLASH_SELF_PATH -ArgumentList @($env:CLASH_RB_PLATFORM, $env:CLASH_RB_BACKUP) -Verb RunAs"
         exit /b
     )
+) else (
+    whoami /groups | findstr /C:"S-1-16-4096" >nul 2>&1
+    if not errorlevel 1 (
+        if defined CLASH_ELEVATED_RETRY (
+            echo 错误：当前进程仍处于 Low 完整性级别（S-1-16-4096），无法访问 ssh-agent。
+            echo 请先退出托盘后从资源管理器重新双击 clash-tray.cmd 或在普通终端执行回滚。
+            pause
+            exit /b 1
+        )
+        echo 检测到当前终端处于 Low 完整性级别，正在请求提权以访问 ssh-agent...
+        set "CLASH_SELF_PATH=%~f0"
+        set "CLASH_RB_PLATFORM=%PLATFORM%"
+        set "CLASH_RB_BACKUP=%BACKUP%"
+        set "CLASH_ELEVATED_RETRY=1"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath $env:CLASH_SELF_PATH -ArgumentList @($env:CLASH_RB_PLATFORM, $env:CLASH_RB_BACKUP) -Verb RunAs"
+        exit /b
+    )
 )
 
 if /I "%BACKUP%"=="--latest" (
