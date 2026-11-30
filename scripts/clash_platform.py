@@ -6,6 +6,7 @@
 
 import argparse
 import ctypes
+import getpass
 import json
 import os
 import sys
@@ -265,6 +266,20 @@ def cmd_deploy(args, parser):
         print("已取消，未做任何修改", file=sys.stderr, flush=True)
         return EXIT_UNCONFIRMED
 
+    ssh = _ssh(args) if platform == "openclash" else None
+    one_time_proxy_auth = None
+    if platform == "openclash" and not os.environ.get(platform_openclash.PROXY_AUTH_ENV):
+        if _stdin_is_console() and platform_openclash.proxy_requires_auth(ssh):
+            try:
+                entered = getpass.getpass(
+                    "检测到 OpenClash 代理端口 %d 开启了认证，请输入一次性验收凭据（格式 用户名:密码，输入不回显，留空将无法通过 HTTP 验收）："
+                    % platform_openclash.PORT
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                entered = ""
+            if entered:
+                one_time_proxy_auth = entered
+
     run = platform_state.create_run(platform, state=args.state)
     platform_state.write_text(run["diff"], plan.get("diff") or "配置内容无变化\n")
     report = {
@@ -289,10 +304,11 @@ def cmd_deploy(args, parser):
             if not report["ok"]:
                 report["note"] = "配置已保留；是否回滚等待负责人确认"
         else:
-            ssh = _ssh(args)
             applied = platform_openclash.apply_openclash(ssh, plan, run["backup"])
             report["applied"] = applied
-            verification = platform_openclash.verify_openclash(ssh)
+            verification = platform_openclash.verify_openclash(
+                ssh, proxy_auth=one_time_proxy_auth
+            )
             report["verify"] = verification
             if verification.get("passed"):
                 report["ok"] = True
@@ -311,12 +327,23 @@ def cmd_deploy(args, parser):
         if getattr(exc, "restored", None) is not None:
             report["rolled_back"] = bool(exc.restored)
         print("部署失败：%s" % exc, file=sys.stderr, flush=True)
+    finally:
+        one_time_proxy_auth = None
     platform_state.write_json(run["report"], report)
     platform_state.prune_runs(platform, state=args.state)
     print("报告：%s" % run["report"], flush=True)
     if report.get("ok"):
         print("部署完成", flush=True)
         return EXIT_OK
+    if report.get("note"):
+        print("结果：%s" % report["note"], file=sys.stderr, flush=True)
+    verify = report.get("verify")
+    if isinstance(verify, dict):
+        for key in ("device_http", "http", "dns", "exit"):
+            item = verify.get(key)
+            if isinstance(item, dict) and item.get("passed") is not True:
+                detail = item.get("detail") or ("状态 %r != %r" % (item.get("status"), item.get("expected")))
+                print("  验收未通过[%s]：%s" % (key, detail), file=sys.stderr, flush=True)
     return EXIT_FAIL
 
 

@@ -310,6 +310,17 @@ def _proxy_auth(environ=None):
     return value or None
 
 
+def proxy_requires_auth(ssh, probe_fn=None):
+    """探测代理端口是否要求 407 认证（只发无认证请求，绝不读取设备 UCI）。"""
+    proxy_url = _proxy_url(ssh)
+    probe = probe_fn or platform_probe.http_status
+    try:
+        status = probe(platform_probe.GSTATIC_URL, proxy=proxy_url, timeout=4.0)
+        return status == 407
+    except Exception as exc:
+        return "407" in str(exc)
+
+
 def _test_config(ssh):
     command = (
         "umask 077 && testdir=$(mktemp -d /etc/openclash/.platform-test.XXXXXX) && "
@@ -434,9 +445,9 @@ def _local_http_command():
 
 
 def verify_openclash(ssh, http_check=None, dns_query=None, ip_info=None,
-                     dns_attempts=3, dns_sleep=time.sleep):
+                     dns_attempts=3, dns_sleep=time.sleep, proxy_auth=None):
     """Q24 可自动观测项；真实 LAN 客户端/WebRTC/重启观察仍为人工项。"""
-    auth = _proxy_auth()
+    auth = proxy_auth if proxy_auth is not None else _proxy_auth()
     host = _ssh_host(ssh)
     proxy_url = _proxy_url(ssh)
     port = _port_open(ssh, PORT)
