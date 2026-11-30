@@ -6,7 +6,10 @@ import tempfile
 import time
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:  # 允许仅使用标准库的子命令（如提权自启辅助）无 PyYAML 启动
+    yaml = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("windows", "openclash")
@@ -28,23 +31,26 @@ class _DuplicateKeyError(Exception):
     """内部标记：YAML 映射出现重复键。"""
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """拒绝重复键的 SafeLoader：PyYAML 默认静默保留后一个值。"""
+if yaml is not None:
+    class _UniqueKeyLoader(yaml.SafeLoader):
+        """拒绝重复键的 SafeLoader：PyYAML 默认静默保留后一个值。"""
 
 
-def _construct_unique_mapping(loader, node, deep=False):
-    mapping = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise _DuplicateKeyError("重复的键 %r" % (key,))
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+    def _construct_unique_mapping(loader, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise _DuplicateKeyError("重复的键 %r" % (key,))
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
 
 
-_UniqueKeyLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
-)
+    _UniqueKeyLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+    )
+else:
+    _UniqueKeyLoader = None
 
 
 def load_yaml_dict(path, unique_keys=True, error_cls=YamlIOError, missing_ok=False):

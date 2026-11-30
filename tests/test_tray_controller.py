@@ -128,6 +128,25 @@ class TrayControllerTest(unittest.TestCase):
             ],
         )
 
+    def test_launch_openclash_terminal_elevates_only_on_low_integrity(self):
+        if os.name != "nt":
+            self.skipTest("仅 Windows 平台验证")
+        ctrl = tray_controller.TrayController(
+            root=Path(r"F:\WorkBuddy AI\Clash"), reg_backend=FakeRegBackend()
+        )
+        with mock.patch("tray_controller.subprocess.Popen") as mock_popen:
+            ctrl.launch_openclash_terminal("deploy", integrity_fn=lambda: "medium")
+        mock_popen.assert_called_once()
+
+        with mock.patch("tray_controller.ctypes.windll.shell32.ShellExecuteW", return_value=42) as mock_se, \
+                mock.patch("tray_controller.subprocess.Popen") as mock_popen:
+            ctrl.launch_openclash_terminal("deploy", integrity_fn=lambda: "low")
+        mock_popen.assert_not_called()
+        mock_se.assert_called_once()
+        self.assertEqual(mock_se.call_args[0][1], "runas")
+        self.assertEqual(mock_se.call_args[0][2], "cmd.exe")
+        self.assertIn("deploy-openclash.cmd", mock_se.call_args[0][3])
+
     def test_hidden_subprocess_kwargs_used_by_powershell_and_ssh(self):
         if os.name != "nt":
             self.skipTest("仅 Windows 平台验证 CREATE_NO_WINDOW")
@@ -220,10 +239,25 @@ class TrayControllerTest(unittest.TestCase):
     def test_build_elevated_autostart_args(self):
         root = Path(r"F:\WorkBuddy AI\Clash")
         shortcut = Path(r"C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\ClashPlatformTray.lnk")
-        args = tray_controller.build_elevated_autostart_args(True, root=root, shortcut_path=shortcut)
+        err_file = Path(r"C:\Temp\err.log")
+        args = tray_controller.build_elevated_autostart_args(
+            True, root=root, shortcut_path=shortcut, error_file=err_file
+        )
         self.assertEqual(args[1:3], ["--set-autostart", "on"])
         self.assertIn(str(root), args)
         self.assertIn(str(shortcut), args)
+        self.assertIn(str(err_file), args)
+
+    def test_main_set_autostart_writes_error_file_when_stderr_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            err_file = Path(tmp) / "err.log"
+            with mock.patch("tray_controller._WinRegBackend.set", side_effect=tray_controller.PlatformError("策略拦截")), \
+                    mock.patch.object(tray_controller.sys, "stderr", None):
+                rc = tray_controller.main([
+                    "--set-autostart", "on", "--root", str(ROOT), "--error-file", str(err_file)
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(err_file.read_text(encoding="utf-8"), "策略拦截")
 
     def test_normalize_menu_item_handles_none_separators_and_items(self):
         self.assertEqual(win_tray.normalize_menu_item(None), (None, None))

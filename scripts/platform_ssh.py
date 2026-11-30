@@ -3,6 +3,7 @@
 平台不读取私钥内容；认证由 Windows ssh-agent 完成。
 """
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -102,6 +103,12 @@ class SshRunner:
         result = self._runner(self.args(command, input_text), input_text, limit)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
+            if os.name == "nt" and "Permission denied" in detail:
+                try:
+                    if win_ps.integrity_level() == "low":
+                        detail += "（当前进程处于 Low 完整性级别，无法访问 Windows ssh-agent 管道；请通过管理员终端或托盘提权入口运行）"
+                except Exception:
+                    pass
             raise SshError("远端命令失败（exit %d）：%s" % (result.returncode, detail))
         return result.stdout or ""
 

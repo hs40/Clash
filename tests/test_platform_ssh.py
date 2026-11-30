@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -53,6 +54,17 @@ class SshRunnerTest(unittest.TestCase):
         with self.assertRaises(platform_ssh.SshError) as ctx:
             platform_ssh.SshRunner(runner=runner).run("false")
         self.assertIn("boom", str(ctx.exception))
+
+    def test_permission_denied_at_low_integrity_adds_actionable_hint(self):
+        def runner(args, input_text, timeout):
+            return SimpleNamespace(returncode=255, stdout="", stderr="root@192.168.2.10: Permission denied (publickey,password).")
+
+        with mock.patch("platform_ssh.os.name", "nt"), \
+                mock.patch("platform_ssh.win_ps.integrity_level", return_value="low"):
+            with self.assertRaises(platform_ssh.SshError) as ctx:
+                platform_ssh.SshRunner(runner=runner).run("true")
+        self.assertIn("Low 完整性级别", str(ctx.exception))
+        self.assertIn("ssh-agent", str(ctx.exception))
 
     def test_put_file_uses_stdin_and_quoted_path(self):
         fake = FakeRunner()
